@@ -167,6 +167,33 @@ fn take_lock() -> Result<fs::File> {
     Ok(f)
 }
 
+/// Опросить ВСЕ источники и взять старшую версию с верной подписью: устаревший или заблокированный источник
+/// (например, GitHub недоступен или отстаёт от зеркала) не мешает обновлению.
+fn newest_release(urls: &[String]) -> Result<(String, Release)> {
+    let http = c::http();
+    let mut best: Option<(String, Release)> = None;
+    let mut errs = vec![];
+    for u in urls {
+        let got = http
+            .get(u)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.bytes())
+            .map_err(|e| anyhow!("{}", e.without_url()))
+            .and_then(|raw| c::open_envelope::<Release>(&raw, "release"))
+            .and_then(|r| r.validate().map(|_| r));
+        match got {
+            Ok(r) => {
+                if best.as_ref().map(|(_, b)| c::ver_gt(&r.version, &b.version)).unwrap_or(true) {
+                    best = Some((u.clone(), r));
+                }
+            }
+            Err(e) => errs.push(format!("{u}: {e:#}")),
+        }
+    }
+    best.ok_or_else(|| anyhow!("ни один источник обновлений не ответил: {}", errs.join("; ")))
+}
+
 struct Guard {
     log: Log,
     state: State,
@@ -356,9 +383,7 @@ impl Guard {
 
     fn check_update(&mut self) -> Result<()> {
         let urls = self.update_urls();
-        let (url, raw) = c::fetch_first(&urls)?;
-        let rel: Release = c::open_envelope(&raw, "release").with_context(|| format!("release.json с {url}"))?;
-        rel.validate()?;
+        let (url, rel) = newest_release(&urls)?;
         if self.state.bootstrap_ver.as_deref().map(|b| !c::ver_gt(b, &rel.version)).unwrap_or(true) {
             let _ = c::write_atomic(&c::home().join("bootstrap.json"), &serde_json::to_vec(&rel.bootstrap)?);
             self.state.bootstrap_ver = Some(rel.version.clone());
