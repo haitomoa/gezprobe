@@ -95,7 +95,7 @@ class H(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *a):
         # коды приглашений в журнал не пишем
-        line = re.sub(r"/i/[A-Za-z0-9_-]+", "/i/<код>", fmt % a)
+        line = re.sub(r"/([is])/[A-Za-z0-9_-]+", r"/\1/<код>", fmt % a)
         sys.stderr.write("%s %s\n" % (self.client_ip(), line))
 
     def client_ip(self):
