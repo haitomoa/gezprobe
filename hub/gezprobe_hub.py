@@ -17,7 +17,7 @@
 Данные: GEZPROBE_HUB_DIR (по умолчанию ~/gezprobe-hub): hub.db, probes.json (sha256 токенов), invites.json,
 static/ (manifest.json → /m/manifest.json, файлы релиза → /dl/<имя>). Шаблоны установщиков — рядом с этим файлом.
 """
-import base64, hashlib, json, os, re, secrets, sqlite3, sys, threading, time
+import base64, hashlib, ipaddress, json, os, re, secrets, sqlite3, sys, threading, time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -37,6 +37,36 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 CODE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 LOCK = threading.Lock()
 _panel = None
+OUR_NETS_FILE = os.path.join(DIR, "our-nets.txt")
+
+
+def our_nets():
+    """Адреса наших VPN-выходов: если отчёт пришёл отсюда, ПК пробы ходит в интернет через наш VPN."""
+    try:
+        lines = open(OUR_NETS_FILE).read().split()
+    except FileNotFoundError:
+        lines = []
+    out = []
+    for x in lines:
+        try:
+            out.append(ipaddress.ip_network(x, strict=False))
+        except ValueError:
+            pass
+    return out
+
+
+def vpn_flag(rep, ip):
+    """0 — прямой выход; 1 — проба сама увидела VPN-адаптер; 2 — отчёт пришёл с нашего сервера."""
+    net = rep.get("net") if isinstance(rep.get("net"), dict) else {}
+    if net.get("vpn"):
+        return 1
+    try:
+        a = ipaddress.ip_address(ip)
+        if any(a in n for n in our_nets()):
+            return 2
+    except ValueError:
+        pass
+    return 0
 
 
 def panel():
@@ -67,6 +97,8 @@ def db():
     CREATE INDEX IF NOT EXISTS r_probe_ts ON results(probe, ts);
     CREATE INDEX IF NOT EXISTS rep_probe_recv ON reports(probe, recv);
     """)
+    if "vpn" not in [r[1] for r in c.execute("PRAGMA table_info(reports)")]:
+        c.execute("ALTER TABLE reports ADD COLUMN vpn INTEGER DEFAULT 0")
     return c
 
 
@@ -272,12 +304,14 @@ class H(BaseHTTPRequestHandler):
         if not want or not auth.startswith("Bearer ") or not secrets.compare_digest(h(auth[7:]), want):
             return self.reply(403)
         now = int(time.time())
+        ip = self.client_ip()
         c = db()
         with c:
             cur = c.execute(
-                "INSERT INTO reports(recv,ts,probe,ip,version,platform,manifest_seq,sub_ok,sub_err,body) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (now, rep.get("ts"), pid, self.client_ip(), rep.get("version"), rep.get("platform"),
-                 rep.get("manifest_seq"), int(bool(sub.get("ok"))), sub.get("err"), raw.decode("utf-8", "replace")))
+                "INSERT INTO reports(recv,ts,probe,ip,version,platform,manifest_seq,sub_ok,sub_err,body,vpn) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (now, rep.get("ts"), pid, ip, rep.get("version"), rep.get("platform"),
+                 rep.get("manifest_seq"), int(bool(sub.get("ok"))), sub.get("err"), raw.decode("utf-8", "replace"),
+                 vpn_flag(rep, ip)))
             for r in results:
                 c.execute("INSERT INTO results VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (cur.lastrowid, now, pid, r.get("name"), r.get("kind"), r.get("proto"), r.get("entry"),

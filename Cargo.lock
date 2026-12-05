@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "gezprobe"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "gezprobe-common",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "gezprobe-common"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "gezprobe-guard"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "gezprobe-common",

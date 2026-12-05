@@ -71,6 +71,22 @@ class HubTest(unittest.TestCase):
         self.assertEqual(self.req(f"/i/{code}")[0], 410)
         self.assertEqual(json.load(open(os.path.join(self.dir, "invites.json")))[code]["config"], "")
 
+    def test_vpn_flagging(self):
+        import sqlite3
+        tok = self.hub.add_probe("pv")
+        body = json.dumps({"probe_id": "pv", "net": {"vpn": True, "iface": "Happ"}, "results": []}).encode()
+        self.assertEqual(self.req("/r", body, tok)[0], 204)
+        open(os.path.join(self.dir, "our-nets.txt"), "w").write("127.0.0.0/8\n")  # тестовый «наш сервер»
+        self.assertEqual(self.req("/r", self.report("pv"), tok)[0], 204)
+        os.remove(os.path.join(self.dir, "our-nets.txt"))
+        self.assertEqual(self.req("/r", self.report("pv"), tok)[0], 204)
+        c = sqlite3.connect(os.path.join(self.dir, "hub.db"))
+        self.assertEqual([r[0] for r in c.execute("SELECT vpn FROM reports WHERE probe='pv' ORDER BY id")], [1, 2, 0])
+        import panel
+        d = panel.dashboard_data(c, ["pv"], 24)
+        outs = [p[1] for p in d["series"]["pv"]["h"]["points"]]
+        self.assertEqual(sorted(outs), ["ok", "via_us", "vpn"])  # в тесте все три отчёта в одну секунду
+
     def test_unknown_invite_and_uninstall(self):
         self.assertEqual(self.req("/i/AAAAAAAAAAAAAAAAAAAA")[0], 410)
         self.assertEqual(self.req("/i/short")[0], 404)

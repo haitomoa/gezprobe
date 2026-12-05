@@ -294,23 +294,37 @@ def dashboard_data(conn, known_probes, hours):
     now = int(time.time())
     since = now - hours * 3600
     probes = []
-    for pid, recv, ip, ver, plat, sub_ok, body in conn.execute(
-            "SELECT probe, recv, ip, version, platform, sub_ok, body FROM reports WHERE id IN "
+    for pid, recv, ip, ver, plat, sub_ok, body, vpn in conn.execute(
+            "SELECT probe, recv, ip, version, platform, sub_ok, body, vpn FROM reports WHERE id IN "
             "(SELECT MAX(id) FROM reports GROUP BY probe)"):
         try:
-            g = json.loads(body).get("guard") or {}
+            b = json.loads(body)
         except ValueError:
-            g = {}
+            b = {}
+        g = b.get("guard") or {}
+        net = b.get("net") if isinstance(b.get("net"), dict) else {}
         probes.append({"id": pid, "last": recv, "ip": ip, "version": ver, "platform": plat, "sub_ok": bool(sub_ok),
+                       "vpn": vpn or 0, "vpn_iface": " ".join(x for x in (net.get("iface"), net.get("desc")) if x),
                        "guard": {"current": g.get("current"), "pending": g.get("pending_ver"),
                                  "bad": list((g.get("bad_until") or {}).keys())}})
     seen = {p["id"] for p in probes}
     probes += [{"id": p, "last": None} for p in sorted(known_probes) if p not in seen]
     series = {}
-    for pid, recv, name, kind, entry, outcome, kbps, so, sn, err in conn.execute(
-            "SELECT r.probe, p.recv, r.name, r.kind, r.entry, r.outcome, r.kbps, r.series_ok, r.series_n, r.err "
+    vpn_marks = {}
+    for pid, recv, vpn in conn.execute("SELECT probe, recv, vpn FROM reports WHERE recv >= ? AND vpn = 1 ORDER BY recv", (since,)):
+        vpn_marks.setdefault(pid, []).append([recv, vpn])
+    for pid, recv, name, kind, entry, outcome, kbps, so, sn, err, vpn in conn.execute(
+            "SELECT r.probe, p.recv, r.name, r.kind, r.entry, r.outcome, r.kbps, r.series_ok, r.series_n, r.err, p.vpn "
             "FROM results r JOIN reports p ON r.report = p.id WHERE p.recv >= ? ORDER BY p.recv", (since,)):
         t = series.setdefault(pid, {}).setdefault(name or "?", {"kind": kind, "entry": entry, "points": []})
         t["entry"] = entry
+        if vpn:  # проба шла через наш VPN — её «работает» ничего не говорит об этой сети
+            outcome, kbps, err = "via_us", 0, ""
         t["points"].append([recv, outcome, kbps or 0, so or 0, sn or 0, (err or "")[:160]])
+    # отчёт «через VPN»: во всех лентах этой пробы — точка vpn (проверки не показательны)
+    for pid, marks in vpn_marks.items():
+        for t in series.get(pid, {}).values():
+            for recv, vpn in marks:
+                t["points"].append([recv, "vpn", 0, 0, 0, ""])
+            t["points"].sort(key=lambda x: x[0])
     return {"now": now, "hours": hours, "probes": probes, "series": series}

@@ -8,11 +8,12 @@ const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/
 const LABEL = {
   ok: "работает", flaky: "с потерями", throttled: "медленно", site_error: "сайт проверки ответил ошибкой",
   no_tcp: "нет соединения со входом", tunnel_fail: "туннель не пропускает трафик", error: "ошибка проверки", skipped: "не успели проверить",
+  vpn: "на ПК включён VPN — проверка пропущена", via_us: "ПК выходит в интернет через наш VPN — результат не показателен",
 };
-const CLS = { ok: "ok", flaky: "warn", throttled: "warn", site_error: "warn", no_tcp: "fail", tunnel_fail: "fail", error: "fail", skipped: "skip" };
-const SHORT = { flaky: "потери", throttled: "медленно", site_error: "ошибка сайта", no_tcp: "нет связи", tunnel_fail: "не пропускает", error: "ошибка", skipped: "не успели" };
+const CLS = { ok: "ok", flaky: "warn", throttled: "warn", site_error: "warn", no_tcp: "fail", tunnel_fail: "fail", error: "fail", skipped: "skip", vpn: "vpn", via_us: "vpn" };
+const SHORT = { flaky: "потери", throttled: "медленно", site_error: "ошибка сайта", no_tcp: "нет связи", tunnel_fail: "не пропускает", error: "ошибка", skipped: "не успели", vpn: "через VPN", via_us: "через VPN" };
 const kb = (v) => v >= 1024 ? `${(v / 1024).toFixed(1).replace(".", ",")} МБ/с` : `${v} КБ/с`;
-const RANK = { none: 0, ok: 1, skip: 2, warn: 3, fail: 4 };
+const RANK = { none: 0, vpn: 1, ok: 2, skip: 3, warn: 4, fail: 5 };
 const SILENT_AFTER = 3600;
 const HOLD = 15 * 60; // отчёты идут раз в 10 мин; дольше 15 мин без отчёта — пауза
 
@@ -111,7 +112,8 @@ function plural(n, one, few, many) {
 
 function verdict(d) {
   const v = $("verdict");
-  const live = d.probes.filter((p) => p.last && d.now - p.last < SILENT_AFTER);
+  const vpnOn = d.probes.filter((p) => p.last && d.now - p.last < SILENT_AFTER && p.vpn);
+  const live = d.probes.filter((p) => p.last && d.now - p.last < SILENT_AFTER && !p.vpn);
   const silent = d.probes.filter((p) => !p.last || d.now - p.last >= SILENT_AFTER);
   const broken = [];
   let total = new Set();
@@ -125,9 +127,10 @@ function verdict(d) {
   }
   v.className = "verdict" + (broken.length || !live.length ? " bad" : "");
   v.textContent = "";
-  if (!live.length) v.append("Ни одна проба не отчитывалась последний час.");
+  if (!live.length) v.append(vpnOn.length ? "Все пробы сейчас за VPN — проверять нечем." : "Ни одна проба не отчитывалась последний час.");
   else if (!broken.length) v.append(`Все ${total.size} ${plural(total.size, "вход работает", "входа работают", "входов работают")} у ${live.length} ${plural(live.length, "пробы", "проб", "проб")}.`);
   else v.append(`Не ${plural(broken.length, "работает", "работают", "работают")} ${broken.length} из ${total.size}: ${broken.slice(0, 4).join("; ")}${broken.length > 4 ? "…" : ""}.`);
+  if (vpnOn.length) v.append(el("small", null, `Не учитываются — на ПК работает VPN: ${vpnOn.map((p) => p.id).join(", ")}.`));
   if (silent.length) v.append(el("small", null, `Молчат: ${silent.map((p) => p.last ? `${p.id} (${ago(p.last, d.now)})` : `${p.id} (ни разу не отчитывалась)`).join(", ")}.`));
 }
 
@@ -196,7 +199,10 @@ function render(d) {
     const bits = [p.ip, p.version && `версия ${p.version}`, p.platform && (p.platform === "x86_64-windows" ? "Windows" : "Linux"),
       p.last && !p.sub_ok && "подписка не загрузилась", g.pending && `ждёт подтверждения ${g.pending}`, g.bad && g.bad.length && `откатывала ${g.bad.join(", ")}`];
     th.title = bits.filter(Boolean).join("\n");
-    if (p.last && (!p.sub_ok || (g.bad && g.bad.length))) th.append(el("span", "flag", !p.sub_ok ? "подписка!" : "откат"));
+    if (p.vpn) {
+      th.append(el("span", "flag vpnf", "через VPN"));
+      th.title += `\n${p.vpn === 1 ? `на ПК включён VPN (${p.vpn_iface})` : "ПК выходит в интернет через наш сервер"} — проверки не показательны`;
+    } else if (p.last && (!p.sub_ok || (g.bad && g.bad.length))) th.append(el("span", "flag", !p.sub_ok ? "подписка!" : "откат"));
     hr.append(th);
   }
   thead.append(hr);
@@ -226,7 +232,7 @@ function render(d) {
         const last = t.points[t.points.length - 1];
         const stale = !p.last || d.now - p.last >= SILENT_AFTER;
         const cls = stale ? "none" : CLS[last[1]] || "fail";
-        const val = cls === "none" ? "нет данных" : cls !== "ok" ? SHORT[last[1]] || last[1] : t.kind === "tls" ? "отвечает" : kb(last[2]);
+        const val = cls === "none" ? "нет данных" : cls === "vpn" ? "через VPN" : cls !== "ok" ? SHORT[last[1]] || last[1] : t.kind === "tls" ? "отвечает" : kb(last[2]);
         const v = el("span", "val " + cls, val);
         v.title = `${clock(last[0])}: ${LABEL[last[1]] || last[1]}${last[5] ? " — " + last[5] : ""}`;
         td.append(v, strip(t.points, d, N, name, "mini"));

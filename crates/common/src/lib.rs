@@ -211,6 +211,7 @@ pub fn verify_file(p: &Path, f: &ReleaseFile) -> Result<()> {
 pub fn http() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .user_agent(format!("gezprobe/{VERSION}"))
+        .no_proxy() // системный прокси (v2rayN «системный прокси») исказил бы проверки
         .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(10))
         .build()
@@ -221,6 +222,7 @@ pub fn http() -> reqwest::blocking::Client {
 pub fn download_to(url: &str, dest: &Path, max: u64) -> Result<()> {
     let c = reqwest::blocking::Client::builder()
         .user_agent(format!("gezprobe/{VERSION}"))
+        .no_proxy()
         .timeout(Duration::from_secs(1800))
         .connect_timeout(Duration::from_secs(15))
         .build()?;

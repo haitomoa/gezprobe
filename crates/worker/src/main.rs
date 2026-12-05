@@ -460,6 +460,7 @@ fn check_extra(e: &Extra, ck: &Checks) -> Res {
     };
     let t = Instant::now();
     let res = reqwest::blocking::Client::builder()
+        .no_proxy()
         .resolve(&e.sni, addr)
         .timeout(Duration::from_secs(ck.timeout_sec.min(20)))
         .danger_accept_invalid_certs(true)
@@ -582,6 +583,66 @@ fn guard_state() -> Value {
     fs::read(c::home().join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
 }
 
+// ---------------------------------------------------------------- VPN на самом ПК
+
+/// Признаки VPN-адаптера в имени/описании интерфейса, через который идёт маршрут в интернет.
+const VPN_MARKS: &[&str] = &[
+    "wintun", "tap-windows", "tap-", "wireguard", "tun", "vpn", "sing-box", "singbox", "xray", "v2ray", "happ", "hiddify",
+    "amnezia", "outline", "openvpn", "clash", "mihomo", "nekobox", "nekoray", "karing", "throne", "tailscale", "zerotier",
+    "warp", "cloudflare", "proton", "nord", "express", "surfshark", "kaspersky secure connection", "adguard",
+];
+
+#[derive(Serialize, Default, Debug)]
+struct NetEnv {
+    /// Маршрут в интернет идёт через VPN-адаптер.
+    vpn: bool,
+    iface: String,
+    desc: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    err: String,
+}
+
+fn looks_like_vpn(iface: &str, desc: &str, linux_type: Option<u32>) -> bool {
+    let hay = format!("{iface} {desc}").to_lowercase();
+    // ARPHRD_NONE (65534): tun и wireguard в Linux
+    linux_type == Some(65534) || VPN_MARKS.iter().any(|m| hay.contains(m))
+}
+
+#[cfg(not(windows))]
+fn net_env() -> NetEnv {
+    let out = Command::new("ip").args(["-j", "route", "get", "1.1.1.1"]).output();
+    let dev = out
+        .ok()
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+        .and_then(|v| v[0]["dev"].as_str().map(String::from))
+        .unwrap_or_default();
+    if dev.is_empty() {
+        return NetEnv { err: "нет маршрута в интернет".into(), ..Default::default() };
+    }
+    let ty = fs::read_to_string(format!("/sys/class/net/{dev}/type")).ok().and_then(|s| s.trim().parse().ok());
+    NetEnv { vpn: looks_like_vpn(&dev, "", ty), iface: dev, ..Default::default() }
+}
+
+#[cfg(windows)]
+fn net_env() -> NetEnv {
+    use std::os::windows::process::CommandExt;
+    let ps = "$r = Find-NetRoute -RemoteIPAddress 1.1.1.1 -ErrorAction Stop | Where-Object InterfaceAlias | Select-Object -First 1; \
+              $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; \
+              [pscustomobject]@{iface=$r.InterfaceAlias; desc=$a.InterfaceDescription} | ConvertTo-Json -Compress";
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .creation_flags(0x0800_0000)
+        .output();
+    match out.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) {
+        Some(v) => {
+            let iface = v["iface"].as_str().unwrap_or_default().to_string();
+            let desc = v["desc"].as_str().unwrap_or_default().to_string();
+            NetEnv { vpn: looks_like_vpn(&iface, &desc, None), iface, desc, ..Default::default() }
+        }
+        None => NetEnv { err: "не удалось определить маршрут".into(), ..Default::default() },
+    }
+}
+
 // ---------------------------------------------------------------- цикл
 
 fn cycle(cfg: &Config, log: &Log) -> Result<Manifest> {
@@ -604,7 +665,11 @@ fn cycle(cfg: &Config, log: &Log) -> Result<Manifest> {
         }
     };
     let sub_ms = t0.elapsed().as_millis() as u64;
-    let targets = sub.as_ref().map(|s| targets_from_sub(s, &m)).unwrap_or_default();
+    let net = net_env();
+    if net.vpn {
+        log.line(&format!("на ПК включён VPN ({} {}) — проверки пропущены, они показали бы туннель, а не эту сеть", net.iface, net.desc));
+    }
+    let targets = if net.vpn { vec![] } else { sub.as_ref().map(|s| targets_from_sub(s, &m)).unwrap_or_default() };
     let budget = Duration::from_secs(m.checks.cycle_budget_sec);
     let mut results = vec![];
     if !targets.is_empty() {
@@ -626,18 +691,18 @@ fn cycle(cfg: &Config, log: &Log) -> Result<Manifest> {
             Err(e) => log.line(&format!("xray: {e:#}")),
         }
     }
-    for e in &m.extra {
+    for e in m.extra.iter().filter(|_| !net.vpn) {
         beat();
         let r = check_extra(e, &m.checks);
         log.line(&format!("{} [tls] {} {}", r.name, r.outcome, r.err));
         results.push(r);
     }
-    let any_working = results.iter().any(|r| is_working(&r.outcome));
+    let any_working = results.iter().any(|r| is_working(&r.outcome)) || net.vpn;
     let report = json!({
         "probe_id": cfg.probe_id, "version": c::VERSION, "platform": c::platform(), "ts": c::now(),
         "manifest_seq": m.seq,
         "sub": {"ok": sub.is_some(), "ms": sub_ms, "err": sub_err, "hosts": targets.len()},
-        "results": results, "guard": guard_state(), "log_tail": log.tail(3000),
+        "results": results, "net": net, "guard": guard_state(), "log_tail": log.tail(3000),
     });
     fs::create_dir_all(spool_dir())?;
     if let Err(e) = c::write_atomic(&spool_dir().join(format!("{}.json", c::now())), &serde_json::to_vec(&report)?) {
@@ -703,6 +768,19 @@ mod tests {
         assert_eq!((m.seq, p), (10, false));
         let (m, p) = choose_manifest(None, None);
         assert_eq!((m.seq, m.interval_sec, m.skip_remarks.clone(), p), (0, 600, vec!["Авто".to_string()], false));
+    }
+
+    #[test]
+    fn vpn_detection() {
+        assert!(looks_like_vpn("Ethernet 3", "Wintun Userspace Tunnel", None));
+        assert!(looks_like_vpn("Happ", "", None));
+        assert!(looks_like_vpn("tun0", "", None));
+        assert!(looks_like_vpn("wg-corp", "", Some(65534)));
+        assert!(looks_like_vpn("Подключение по локальной сети", "TAP-Windows Adapter V9", None));
+        assert!(!looks_like_vpn("Ethernet", "Realtek PCIe GbE Family Controller", None));
+        assert!(!looks_like_vpn("Беспроводная сеть", "Intel(R) Wi-Fi 6 AX201 160MHz", None));
+        assert!(!looks_like_vpn("enp3s0", "", Some(1)));
+        assert!(!looks_like_vpn("wlan0", "", Some(1)));
     }
 
     #[test]
