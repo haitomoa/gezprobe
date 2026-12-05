@@ -1,0 +1,13 @@
+[package]
+name = "gezprobe-guard"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gezprobe-common = { path = "../common" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"

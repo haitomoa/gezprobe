@@ -1,0 +1,73 @@
+# Сборка gezprobe для Linux и Windows + xray-core (версия закреплена, sha256 сверяется).
+# Тег v* → черновик релиза с файлами. ПОДПИСЬ (release.json) делается не здесь, а на машине владельца:
+# tools/publish_release.sh скачивает черновик, сверяет, подписывает, выкладывает release.json и публикует.
+name: build
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  XRAY_VERSION: v26.11.9
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, plat: x86_64-linux, xzip: Xray-linux-64.zip, ext: "" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, plat: x86_64-windows, xzip: Xray-windows-64.zip, ext: ".exe" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - name: cargo build
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: xray-core
+        shell: bash
+        run: |
+          base=https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION
+          curl -sSfL -o x.zip "$base/${{ matrix.xzip }}"
+          curl -sSfL -o x.dgst "$base/${{ matrix.xzip }}.dgst"
+          want=$(grep -i 'sha2-256' x.dgst | awk '{print $2}')
+          got=$( (sha256sum x.zip 2>/dev/null || certutil -hashfile x.zip SHA256 | sed -n 2p) | awk '{print $1}' | tr -d ' \r')
+          [ "$want" = "$got" ] || { echo "sha256 xray не сошёлся: $want != $got"; exit 1; }
+          python3 -c "import zipfile;zipfile.ZipFile('x.zip').extract('xray${{ matrix.ext }}','.')"
+      - name: dist
+        shell: bash
+        run: |
+          d=dist/${{ matrix.plat }}; mkdir -p $d guard
+          cp target/${{ matrix.target }}/release/gezprobe${{ matrix.ext }} xray${{ matrix.ext }} $d/
+          cp target/${{ matrix.target }}/release/gezprobe-guard${{ matrix.ext }} guard/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.plat }}
+          path: |
+            dist
+            guard
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: art, merge-multiple: true }
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -R art
+          gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" \
+            --notes "Черновик. Публикуется после подписи release.json владельцем." \
+            art/dist/x86_64-linux/* art/dist/x86_64-windows/* art/guard/* \
+            packaging/linux/install.sh packaging/windows/install.ps1 packaging/windows/install.cmd

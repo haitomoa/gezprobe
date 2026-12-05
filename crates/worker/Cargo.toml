@@ -1,0 +1,15 @@
+[package]
+name = "gezprobe"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gezprobe"
+path = "src/main.rs"
+
+[dependencies]
+gezprobe-common = { path = "../common" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
