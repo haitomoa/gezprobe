@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>gezprobe — табло</title>
+<link rel="stylesheet" href="/panel/app.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='6' width='3' height='4' fill='%231F8A70'/%3E%3Crect x='6.5' y='3' width='3' height='10' fill='%231F8A70'/%3E%3Crect x='12' y='5' width='3' height='6' fill='%23C4372F'/%3E%3C/svg%3E">
+<script src="/panel/app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <span class="mark">gezprobe</span>
+  <nav class="range" id="range" hidden aria-label="Период">
+    <button type="button" data-h="6">6 часов</button>
+    <button type="button" data-h="24" aria-pressed="true">сутки</button>
+    <button type="button" data-h="72">3 суток</button>
+  </nav>
+  <span class="fresh" id="fresh" aria-live="polite"></span>
+  <button type="button" class="quiet" id="logout" hidden>Выйти</button>
+</header>
+
+<main id="app">
+  <section class="gate" id="gate" hidden>
+    <h1 id="gate-title">Табло проб</h1>
+    <p id="gate-text">Вход только по passkey, привязанному к этому табло.</p>
+    <label class="field" id="name-field" hidden>Как назвать ключ
+      <input id="key-name" maxlength="40" placeholder="Например: телефон" autocomplete="off">
+    </label>
+    <button type="button" class="primary" id="gate-btn">Войти по passkey</button>
+    <p class="err" id="gate-err" role="alert"></p>
+  </section>
+
+  <section id="board" hidden>
+    <p class="verdict" id="verdict"></p>
+    <div id="probes"></div>
+    <dl class="legend">
+      <div><dt class="c ok"></dt><dd>работает</dd></div>
+      <div><dt class="c warn"></dt><dd>медленно, с потерями или сайт проверки ответил ошибкой</dd></div>
+      <div><dt class="c fail"></dt><dd>не работает</dd></div>
+      <div><dt class="c skip"></dt><dd>не успели проверить</dd></div>
+      <div><dt class="c none"></dt><dd>нет отчёта</dd></div>
+    </dl>
+  </section>
+</main>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+</body>
+</html>

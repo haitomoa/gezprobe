@@ -6,6 +6,8 @@
     gezprobe_hub.py invite <id> < config.toml      приглашение на установку одной командой (48 ч, печатает код)
     gezprobe_hub.py status                         кто жив, кто молчит, последние исходы по хостам
     gezprobe_hub.py history <probe> [часы]         исходы по времени (по часам приёмника)
+    gezprobe_hub.py panel-invite                   ссылка привязки passkey к панели /panel (15 минут)
+    gezprobe_hub.py panel-keys [rm <id>]           ключи панели; rm — отвязать и выйти везде
 
 Установка одной командой (код из `invite`):
     Windows:  irm https://probe.gezzolith.com/i/<код> | iex
@@ -16,7 +18,9 @@
 static/ (manifest.json → /m/manifest.json, файлы релиза → /dl/<имя>). Шаблоны установщиков — рядом с этим файлом.
 """
 import base64, hashlib, json, os, re, secrets, sqlite3, sys, threading, time
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 DIR = os.environ.get("GEZPROBE_HUB_DIR", os.path.expanduser("~/gezprobe-hub"))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +36,24 @@ INVITE_TTL = 48 * 3600
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 CODE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 LOCK = threading.Lock()
+_panel = None
+
+
+def panel():
+    """Модуль панели грузится лениво: приёмник отчётов работает, даже если панель сломана."""
+    global _panel
+    if _panel is None:
+        sys.path.insert(0, HERE)
+        import panel as p
+        _panel = (p, p.Store(DIR, PUBLIC))
+    return _panel
+
+
+PANEL_FILES = {"/panel": ("panel.html", "text/html; charset=utf-8"),
+               "/panel/app.js": ("panel.js", "text/javascript; charset=utf-8"),
+               "/panel/app.css": ("panel.css", "text/css; charset=utf-8")}
+PANEL_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; "
+             "font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 
 
 def db():
@@ -101,10 +123,12 @@ class H(BaseHTTPRequestHandler):
     def client_ip(self):
         return self.headers.get("CF-Connecting-IP") or self.headers.get("X-Real-IP") or self.client_address[0]
 
-    def reply(self, code, body=b"", ctype="text/plain; charset=utf-8"):
+    def reply(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=()):
         if isinstance(body, str):
             body = body.encode("utf-8")
         self.send_response(code)
+        for k, v in headers:
+            self.send_header(k, v)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         # пробы отличают ответ приёмника от ошибок Cloudflare/сети: виновата версия только при 4xx ОТСЮДА
@@ -113,10 +137,79 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    # ------------------------------------------------------------ панель
+
+    def session_tok(self):
+        c = SimpleCookie(self.headers.get("Cookie", ""))
+        return c["gp_s"].value if "gp_s" in c else None
+
+    def panel_json(self, code, obj, headers=()):
+        self.reply(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8", headers)
+
+    def panel_get(self, path):
+        if path in PANEL_FILES:
+            name, ctype = PANEL_FILES[path]
+            with open(os.path.join(HERE, name), "rb") as f:
+                body = f.read()
+            return self.reply(200, body, ctype,
+                              [("Content-Security-Policy", PANEL_CSP), ("X-Content-Type-Options", "nosniff"),
+                               ("Referrer-Policy", "no-referrer")])
+        p, store = panel()
+        if path == "/panel/api/me":
+            return self.panel_json(200 if store.session_ok(self.session_tok()) else 401, {"keys": len(store.keys())})
+        if path == "/panel/api/data":
+            if not store.session_ok(self.session_tok()):
+                return self.panel_json(401, {"error": "нужен вход"})
+            q = parse_qs(urlparse(self.path).query)
+            hours = min(max(int((q.get("hours") or ["24"])[0] or 24), 1), 168)
+            c = db()
+            try:
+                data = p.dashboard_data(c, probes().keys(), hours)
+            finally:
+                c.close()
+            return self.panel_json(200, data)
+        self.reply(404)
+
+    def panel_post(self, path):
+        p, store = panel()
+        if self.headers.get("Origin") != PUBLIC:
+            return self.panel_json(403, {"error": "чужой источник запроса"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(min(n, 65536)) or b"{}") if n else {}
+        except ValueError:
+            return self.panel_json(400, {"error": "кривой запрос"})
+        cookie = lambda tok, age: ("Set-Cookie", f"gp_s={tok}; Path=/panel; Max-Age={age}; HttpOnly; Secure; SameSite=Strict")
+        try:
+            if path == "/panel/api/register/begin":
+                if not store.setup_valid(body.get("setup")):
+                    return self.panel_json(403, {"error": "Ссылка привязки недействительна или устарела. Получите новую: gezprobe_hub.py panel-invite"})
+                return self.panel_json(200, p.register_begin(store))
+            if path == "/panel/api/register/finish":
+                if not store.setup_valid(body.get("setup"), consume=True):
+                    return self.panel_json(403, {"error": "Ссылка привязки недействительна или устарела."})
+                name = p.register_finish(store, body)
+                return self.panel_json(200, {"name": name}, [cookie(store.new_session(), p.SESSION_TTL)])
+            if path == "/panel/api/login/begin":
+                return self.panel_json(200, p.login_begin(store))
+            if path == "/panel/api/login/finish":
+                p.login_finish(store, body)
+                return self.panel_json(200, {"ok": True}, [cookie(store.new_session(), p.SESSION_TTL)])
+            if path == "/panel/api/logout":
+                store.drop_session(self.session_tok())
+                return self.panel_json(200, {"ok": True}, [cookie("", 0)])
+        except (ValueError, KeyError, TypeError) as e:
+            return self.panel_json(400, {"error": f"Вход не удался: {e}"})
+        self.reply(404)
+
+    # ------------------------------------------------------------ пробы
+
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/health":
             return self.reply(200, "ok")
+        if path == "/panel" or path.startswith("/panel/"):
+            return self.panel_get(path)
         if path in ("/u", "/u.sh"):
             return self.reply(200, render("uninstall.sh" if path.endswith(".sh") else "uninstall.ps1"))
         m = re.fullmatch(r"/i/([A-Za-z0-9_-]+?)(\.sh)?", path)
@@ -156,6 +249,8 @@ class H(BaseHTTPRequestHandler):
         self.reply(200, s)
 
     def do_POST(self):
+        if self.path.startswith("/panel/api/"):
+            return self.panel_post(self.path.split("?")[0])
         if self.path != "/r":
             return self.reply(404)
         auth = self.headers.get("Authorization", "")
@@ -285,6 +380,24 @@ def main(a):
         print(invite(a[1], sys.stdin.read()))
     elif a[:1] == ["status"]:
         status()
+    elif a[:1] == ["panel-invite"]:
+        p, store = panel()
+        print(f"{PUBLIC}/panel#setup={store.new_setup()}\nСсылка действует 15 минут, одна привязка.")
+    elif a[:1] == ["panel-keys"]:
+        p, store = panel()
+        keys = store.keys()
+        if a[1:2] == ["rm"] and len(a) == 3:
+            if keys.pop(a[2], None) is None:
+                sys.exit("нет такого ключа")
+            store.save_keys(keys)
+            store.drop_all_sessions()
+            print("ключ отвязан, все сессии панели закрыты")
+        else:
+            for kid, k in keys.items():
+                used = time.strftime("%d.%m %H:%M", time.localtime(k["used"])) if k.get("used") else "не входил"
+                print(f"{kid}  {k['name']}  добавлен {time.strftime('%d.%m.%Y', time.localtime(k['added']))}  вход: {used}")
+            if not keys:
+                print("ключей нет — привязать: panel-invite")
     elif a[:1] == ["history"] and len(a) >= 2:
         history(a[1], a[2] if len(a) > 2 else 24)
     else:
