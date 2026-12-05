@@ -12,7 +12,7 @@ function Uninstall-Gezprobe {
     if (Test-Path $Guard) { & $Guard uninstall | Out-Null }
     elseif (Get-Service gezprobe -ErrorAction SilentlyContinue) { sc.exe stop gezprobe | Out-Null; Start-Sleep 3; sc.exe delete gezprobe | Out-Null }
     Get-Process gezprobe, xray -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Data*" } | Stop-Process -Force
-    try { Remove-MpPreference -ExclusionPath $Data, $Bin } catch {}
+    try { Remove-MpPreference -ExclusionPath $Data, $Bin -ErrorAction Stop } catch {}
     Remove-Item -Recurse -Force $Data, $Bin -ErrorAction SilentlyContinue
     Write-Host 'gezprobe удалён.' -ForegroundColor Green
 }

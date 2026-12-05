@@ -50,7 +50,7 @@ function Install-Gezprobe {
     icacls $Data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { Say 'Не удалось выставить права на папку данных.' Red; return }
     if (Get-ChildItem $Data -Force) { icacls "$Data\*" /reset /T /C /Q | Out-Null }
-    try { Add-MpPreference -ExclusionPath $Data, $Bin } catch { Say '      (антивирус: исключение не добавлено — не страшно)' DarkGray }
+    try { Add-MpPreference -ExclusionPath $Data, $Bin -ErrorAction Stop } catch { Say '      (Защитник Windows выключен или занят другим антивирусом — исключение не добавлено, это не страшно)' DarkGray }
 
     # 3. сторож: скачать и сверить контрольную сумму
     Say '[2/5] Скачиваю программу…'
