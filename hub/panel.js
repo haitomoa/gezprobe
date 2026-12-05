@@ -12,6 +12,7 @@ const LABEL = {
 const CLS = { ok: "ok", flaky: "warn", throttled: "warn", site_error: "warn", no_tcp: "fail", tunnel_fail: "fail", error: "fail", skipped: "skip" };
 const RANK = { none: 0, ok: 1, skip: 2, warn: 3, fail: 4 };
 const SILENT_AFTER = 3600;
+const HOLD = 15 * 60; // отчёты идут раз в 10 мин; дольше 15 мин без отчёта — пауза
 
 let hours = Number(localStorage.getItem("gp-hours")) || 24;
 let timer = null;
@@ -178,13 +179,18 @@ function render(d) {
       const strip = el("div", "strip");
       strip.style.gridTemplateColumns = `repeat(${buckets}, 1fr)`;
       const cells = Array.from({ length: buckets }, () => ({ cls: "none", pts: [] }));
-      for (const pt of t.points) {
-        const i = Math.min(buckets - 1, Math.floor((pt[0] - start) / span));
-        if (i < 0) continue;
+      // отчёт действует до следующего, но не дольше HOLD: серым остаются только настоящие паузы
+      t.points.forEach((pt, k) => {
+        const next = t.points[k + 1];
+        const until = Math.min(next ? next[0] : d.now, pt[0] + HOLD, d.now);
         const c = CLS[pt[1]] || "fail";
-        if (RANK[c] > RANK[cells[i].cls]) cells[i].cls = c;
-        cells[i].pts.push(pt);
-      }
+        const i0 = Math.max(0, Math.floor((pt[0] - start) / span));
+        const i1 = Math.min(buckets - 1, Math.max(i0, Math.ceil((until - start) / span) - 1));
+        for (let i = i0; i <= i1; i++) {
+          if (RANK[c] > RANK[cells[i].cls]) cells[i].cls = c;
+          cells[i].pts.push(pt);
+        }
+      });
       cells.forEach((c, i) => {
         const cell = el("span", "cell " + c.cls);
         if (c.pts.length) {
