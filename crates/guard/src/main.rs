@@ -605,7 +605,8 @@ mod win {
             account_name: Some(format!(r"NT SERVICE\{NAME}").into()),
             account_password: None,
         };
-        let svc = m.create_service(&info, ServiceAccess::CHANGE_CONFIG)?;
+        // START нужен не для запуска: без него Windows не даёт задать перезапуск при сбое (SC_ACTION_RESTART) — ошибка 5
+        let svc = m.create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
         let _ = svc.set_description("Раз в несколько минут проверяет, работают ли VPN-входы из этой сети, и отправляет результат владельцу.");
         let actions = ServiceFailureActions {
             reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
