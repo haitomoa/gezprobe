@@ -45,8 +45,11 @@ function Install-Gezprobe {
     # 2. папки: программа — только администраторы; данные — SYSTEM, администраторы и сама служба
     New-Item -ItemType Directory -Force -Path $Bin, $Data | Out-Null
     # SID-ы, а не имена: на русской Windows группа называется «Администраторы»
-    icacls $Data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T /C /Q | Out-Null
+    # права ставим только на папку (флаги наследования (OI)(CI) к файлам неприменимы — с /T файлы остались бы без прав),
+    # а всему внутри возвращаем наследование от папки (заодно чинит файлы прошлых попыток)
+    icacls $Data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { Say 'Не удалось выставить права на папку данных.' Red; return }
+    if (Get-ChildItem $Data -Force) { icacls "$Data\*" /reset /T /C /Q | Out-Null }
     try { Add-MpPreference -ExclusionPath $Data, $Bin } catch { Say '      (антивирус: исключение не добавлено — не страшно)' DarkGray }
 
     # 3. сторож: скачать и сверить контрольную сумму
@@ -73,7 +76,7 @@ function Install-Gezprobe {
     Say '[4/5] Регистрирую службу Windows…'
     & $Guard install | Out-Null
     if ($LASTEXITCODE -ne 0) { Say 'Не удалось зарегистрировать службу.' Red; return }
-    icacls $Data /grant 'NT SERVICE\gezprobe:(OI)(CI)M' /T /C /Q | Out-Null
+    icacls $Data /grant 'NT SERVICE\gezprobe:(OI)(CI)M' /Q | Out-Null  # наследуется вниз само
     if ($LASTEXITCODE -ne 0) { Say 'Не удалось выдать службе права на папку данных.' Red; return }
     Start-Service gezprobe
 
