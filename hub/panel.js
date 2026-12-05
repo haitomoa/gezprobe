@@ -115,21 +115,26 @@ function verdict(d) {
   const vpnOn = d.probes.filter((p) => p.last && d.now - p.last < SILENT_AFTER && p.vpn);
   const live = d.probes.filter((p) => p.last && d.now - p.last < SILENT_AFTER && !p.vpn);
   const silent = d.probes.filter((p) => !p.last || d.now - p.last >= SILENT_AFTER);
-  const broken = [];
+  const broken = new Map(); // вход → пробы, у которых он не работает
   let total = new Set();
   for (const p of live) {
     for (const [name, t] of Object.entries(d.series[p.id] || {})) {
       const last = t.points[t.points.length - 1];
       if (!last || last[0] < p.last - 60) continue; // вход пропал из свежего отчёта
       total.add(name);
-      if (CLS[last[1]] === "fail") broken.push(`${clean(name)} — у ${p.id}`);
+      if (CLS[last[1]] === "fail") broken.set(name, [...(broken.get(name) || []), p.id]);
     }
   }
-  v.className = "verdict" + (broken.length || !live.length ? " bad" : "");
+  v.className = "verdict" + (broken.size || !live.length ? " bad" : "");
   v.textContent = "";
   if (!live.length) v.append(vpnOn.length ? "Все пробы сейчас за VPN — проверять нечем." : "Ни одна проба не отчитывалась последний час.");
-  else if (!broken.length) v.append(`Все ${total.size} ${plural(total.size, "вход работает", "входа работают", "входов работают")} у ${live.length} ${plural(live.length, "пробы", "проб", "проб")}.`);
-  else v.append(`Не ${plural(broken.length, "работает", "работают", "работают")} ${broken.length} из ${total.size}: ${broken.slice(0, 4).join("; ")}${broken.length > 4 ? "…" : ""}.`);
+  else if (!broken.size) v.append(`Все ${total.size} ${plural(total.size, "вход работает", "входа работают", "входов работают")} у ${live.length} ${plural(live.length, "пробы", "проб", "проб")}.`);
+  else {
+    const who = (ids) => ids.length === live.length ? (live.length > 1 ? "у всех проб" : `у ${ids[0]}`) : `у ${ids.join(", ")}`;
+    const items = [...broken].map(([n, ids]) => `${clean(n)} (${who(ids)})`);
+    v.append(`Не ${plural(broken.size, "работает", "работают", "работают")} ${broken.size} из ${total.size} ${plural(total.size, "входа", "входов", "входов")}`);
+    v.append(el("small", null, items.join(" · ")));
+  }
   if (vpnOn.length) v.append(el("small", null, `Не учитываются — на ПК работает VPN: ${vpnOn.map((p) => p.id).join(", ")}.`));
   if (silent.length) v.append(el("small", null, `Молчат: ${silent.map((p) => p.last ? `${p.id} (${ago(p.last, d.now)})` : `${p.id} (ни разу не отчитывалась)`).join(", ")}.`));
 }
