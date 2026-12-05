@@ -10,6 +10,8 @@ const LABEL = {
   no_tcp: "нет соединения со входом", tunnel_fail: "туннель не пропускает трафик", error: "ошибка проверки", skipped: "не успели проверить",
 };
 const CLS = { ok: "ok", flaky: "warn", throttled: "warn", site_error: "warn", no_tcp: "fail", tunnel_fail: "fail", error: "fail", skipped: "skip" };
+const SHORT = { flaky: "потери", throttled: "медленно", site_error: "ошибка сайта", no_tcp: "нет связи", tunnel_fail: "не пропускает", error: "ошибка", skipped: "не успели" };
+const kb = (v) => v >= 1024 ? `${(v / 1024).toFixed(1).replace(".", ",")} МБ/с` : `${v} КБ/с`;
 const RANK = { none: 0, ok: 1, skip: 2, warn: 3, fail: 4 };
 const SILENT_AFTER = 3600;
 const HOLD = 15 * 60; // отчёты идут раз в 10 мин; дольше 15 мин без отчёта — пауза
@@ -129,88 +131,141 @@ function verdict(d) {
   if (silent.length) v.append(el("small", null, `Молчат: ${silent.map((p) => p.last ? `${p.id} (${ago(p.last, d.now)})` : `${p.id} (ни разу не отчитывалась)`).join(", ")}.`));
 }
 
-function axisRow(d, buckets) {
-  const row = el("div", "row axis");
-  row.append(el("div", "name", ""));
-  const s = el("div", "strip");
-  const start = d.now - d.hours * 3600;
-  const step = d.hours <= 6 ? 3600 : d.hours <= 24 ? 4 * 3600 : 12 * 3600;
-  for (let t = Math.ceil(start / step) * step; t < d.now; t += step) {
-    const sp = el("span", null, new Date(t * 1000).toLocaleTimeString("ru-RU", d.hours > 24 ? { day: "2-digit", hour: "2-digit" } : { hour: "2-digit", minute: "2-digit" }));
-    sp.style.left = `${((t - start) / (d.hours * 3600)) * 100}%`;
-    s.append(sp);
-  }
-  row.append(s, el("div", "now", "сейчас"));
-  return row;
+// ленты: отчёт действует до следующего, но не дольше HOLD
+function buckets(points, d, n) {
+  const start = d.now - d.hours * 3600, span = (d.hours * 3600) / n;
+  const cells = Array.from({ length: n }, () => ({ cls: "none", pts: [] }));
+  points.forEach((pt, k) => {
+    const next = points[k + 1];
+    const until = Math.min(next ? next[0] : d.now, pt[0] + HOLD, d.now);
+    const c = CLS[pt[1]] || "fail";
+    const i0 = Math.max(0, Math.floor((pt[0] - start) / span));
+    const i1 = Math.min(n - 1, Math.max(i0, Math.ceil((until - start) / span) - 1));
+    for (let i = i0; i <= i1; i++) {
+      if (RANK[c] > RANK[cells[i].cls]) cells[i].cls = c;
+      cells[i].pts.push(pt);
+    }
+  });
+  return cells;
 }
+
+function strip(points, d, n, name, cls) {
+  const s = el("div", cls);
+  s.style.gridTemplateColumns = `repeat(${n}, 1fr)`;
+  for (const c of buckets(points, d, n)) {
+    const cell = el("span", "cell " + c.cls);
+    if (c.pts.length) cell.dataset.tip = JSON.stringify({ name, pts: c.pts.slice(-4) });
+    s.append(cell);
+  }
+  return s;
+}
+
+const split = (name) => {
+  const n = clean(name), i = n.indexOf(" · ");
+  return i > 0 ? [n.slice(0, i), n.slice(i + 3)] : ["Прочее", n];
+};
+
+const opened = new Set(JSON.parse(localStorage.getItem("gp-open") || "[]"));
 
 function render(d) {
   verdict(d);
   const box = $("probes");
   box.textContent = "";
-  const buckets = 144;
-  const span = (d.hours * 3600) / buckets;
-  const start = d.now - d.hours * 3600;
-  for (const p of [...d.probes].sort((a, b) => a.id.localeCompare(b.id))) {
-    const sec = el("section", "probe");
-    const head = el("div", "probe-head");
-    head.append(el("h2", null, p.id));
-    const live = p.last && d.now - p.last < SILENT_AFTER;
-    head.append(el("span", "state " + (live ? "live" : "silent"), p.last ? (live ? "на связи" : "молчит") : "ни разу не отчитывалась"));
-    if (p.last) {
-      const g = p.guard || {};
-      const bits = [ago(p.last, d.now), p.ip, `версия ${p.version}`, p.platform === "x86_64-windows" ? "Windows" : "Linux"];
-      if (!p.sub_ok) bits.push("подписка не загрузилась");
-      if (g.pending) bits.push(`ждёт подтверждения ${g.pending}`);
-      if (g.bad && g.bad.length) bits.push(`откатывала ${g.bad.join(", ")}`);
-      head.append(el("span", "meta", bits.join(", ")));
-    }
-    sec.append(head);
-    const series = d.series[p.id] || {};
-    const names = Object.keys(series).sort((a, b) => a.localeCompare(b, "ru"));
-    if (!names.length) { sec.append(el("p", "meta", "За этот период отчётов нет.")); box.append(sec); continue; }
-    const board = el("div", "board");
-    board.append(axisRow(d, buckets));
-    for (const name of names) {
-      const t = series[name];
-      const row = el("div", "row");
-      const nm = el("div", "name", clean(name));
-      nm.title = `${name}\n${t.entry || ""}`;
-      const strip = el("div", "strip");
-      strip.style.gridTemplateColumns = `repeat(${buckets}, 1fr)`;
-      const cells = Array.from({ length: buckets }, () => ({ cls: "none", pts: [] }));
-      // отчёт действует до следующего, но не дольше HOLD: серым остаются только настоящие паузы
-      t.points.forEach((pt, k) => {
-        const next = t.points[k + 1];
-        const until = Math.min(next ? next[0] : d.now, pt[0] + HOLD, d.now);
-        const c = CLS[pt[1]] || "fail";
-        const i0 = Math.max(0, Math.floor((pt[0] - start) / span));
-        const i1 = Math.min(buckets - 1, Math.max(i0, Math.ceil((until - start) / span) - 1));
-        for (let i = i0; i <= i1; i++) {
-          if (RANK[c] > RANK[cells[i].cls]) cells[i].cls = c;
-          cells[i].pts.push(pt);
-        }
-      });
-      cells.forEach((c, i) => {
-        const cell = el("span", "cell " + c.cls);
-        if (c.pts.length) {
-          cell.tabIndex = 0;
-          cell.dataset.tip = JSON.stringify({ name, pts: c.pts });
-        }
-        strip.append(cell);
-      });
-      const last = t.points[t.points.length - 1];
-      const cls = CLS[last[1]] || "fail";
-      const nowTxt = cls !== "ok" ? LABEL[last[1]] || last[1] : t.kind === "tls" ? "отвечает" : `${last[2]} КБ/с`;
-      const now = el("div", "now " + cls, nowTxt);
-      now.title = `${clock(last[0])}: ${LABEL[last[1]] || last[1]}${last[5] ? " — " + last[5] : ""}`;
-      row.append(nm, strip, now);
-      board.append(row);
-    }
-    sec.append(board);
-    box.append(sec);
+  // сначала пробы с отчётами, без отчётов — в конце
+  const probes = [...d.probes].sort((a, b) => (!a.last - !b.last) || a.id.localeCompare(b.id));
+  // все входы из всех проб, по группам
+  const names = [...new Set(probes.flatMap((p) => Object.keys(d.series[p.id] || {})))];
+  const groups = new Map();
+  for (const n of names.sort((a, b) => clean(a).localeCompare(clean(b), "ru"))) {
+    const [g] = split(n);
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(n);
   }
+  const table = el("table", "matrix");
+  table.style.setProperty("--cols", probes.length);
+  const thead = el("thead"), hr = el("tr");
+  hr.append(el("th", "entry-h", ""));
+  for (const p of probes) {
+    const th = el("th", "probe-h");
+    th.scope = "col";
+    const live = p.last && d.now - p.last < SILENT_AFTER;
+    th.append(el("span", "pid", p.id));
+    const st = el("span", "pst " + (live ? "live" : "silent"), p.last ? (live ? ago(p.last, d.now) : `молчит ${ago(p.last, d.now)}`) : "нет отчётов");
+    th.append(st);
+    const g = p.guard || {};
+    const bits = [p.ip, p.version && `версия ${p.version}`, p.platform && (p.platform === "x86_64-windows" ? "Windows" : "Linux"),
+      p.last && !p.sub_ok && "подписка не загрузилась", g.pending && `ждёт подтверждения ${g.pending}`, g.bad && g.bad.length && `откатывала ${g.bad.join(", ")}`];
+    th.title = bits.filter(Boolean).join("\n");
+    if (p.last && (!p.sub_ok || (g.bad && g.bad.length))) th.append(el("span", "flag", !p.sub_ok ? "подписка!" : "откат"));
+    hr.append(th);
+  }
+  thead.append(hr);
+  table.append(thead);
+  const N = 48;
+  for (const [g, list] of groups) {
+    const tb = el("tbody");
+    const gr = el("tr", "group");
+    const gth = el("th", null, g);
+    gth.colSpan = probes.length + 1;
+    gr.append(gth);
+    tb.append(gr);
+    for (const name of list) {
+      const tr = el("tr", "entry");
+      const th = el("th", "ename");
+      th.scope = "row";
+      const btn = el("button", "toggle", split(name)[1]);
+      btn.type = "button";
+      btn.setAttribute("aria-expanded", String(opened.has(name)));
+      btn.onclick = () => { opened.has(name) ? opened.delete(name) : opened.add(name); localStorage.setItem("gp-open", JSON.stringify([...opened])); render(d); };
+      th.append(btn);
+      tr.append(th);
+      for (const p of probes) {
+        const t = (d.series[p.id] || {})[name];
+        const td = el("td", "pc");
+        if (!t || !t.points.length) { td.append(el("span", "nodata", "—")); tr.append(td); continue; }
+        const last = t.points[t.points.length - 1];
+        const stale = !p.last || d.now - p.last >= SILENT_AFTER;
+        const cls = stale ? "none" : CLS[last[1]] || "fail";
+        const val = cls === "none" ? "нет данных" : cls !== "ok" ? SHORT[last[1]] || last[1] : t.kind === "tls" ? "отвечает" : kb(last[2]);
+        const v = el("span", "val " + cls, val);
+        v.title = `${clock(last[0])}: ${LABEL[last[1]] || last[1]}${last[5] ? " — " + last[5] : ""}`;
+        td.append(v, strip(t.points, d, N, name, "mini"));
+        tr.append(td);
+      }
+      tb.append(tr);
+      if (opened.has(name)) {
+        const dr = el("tr", "detail");
+        const dtd = el("td");
+        dtd.colSpan = probes.length + 1;
+        dtd.append(axis(d));
+        for (const p of probes) {
+          const t = (d.series[p.id] || {})[name];
+          const line = el("div", "dline");
+          line.append(el("span", "dp", p.id), t ? strip(t.points, d, 144, `${clean(name)} — ${p.id}`, "wide") : el("span", "nodata", "нет отчётов"));
+          dtd.append(line);
+        }
+        dr.append(dtd);
+        tb.append(dr);
+      }
+    }
+    table.append(tb);
+  }
+  box.append(names.length ? table : el("p", "meta", "За этот период отчётов нет."));
   $("fresh").textContent = `обновлено ${new Date(d.now * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}`;
+}
+
+function axis(d) {
+  const line = el("div", "dline axis");
+  const s = el("div", "wide ticks");
+  const start = d.now - d.hours * 3600;
+  const step = d.hours <= 6 ? 3600 : d.hours <= 24 ? 3 * 3600 : 12 * 3600;
+  for (let t = Math.ceil(start / step) * step; t < d.now; t += step) {
+    const sp = el("span", null, new Date(t * 1000).toLocaleTimeString("ru-RU", d.hours > 24 ? { day: "2-digit", hour: "2-digit" } : { hour: "2-digit", minute: "2-digit" }));
+    sp.style.left = `${((t - start) / (d.hours * 3600)) * 100}%`;
+    s.append(sp);
+  }
+  line.append(el("span", "dp", ""), s);
+  return line;
 }
 
 // подсказка по клетке: мышь и клавиатура
