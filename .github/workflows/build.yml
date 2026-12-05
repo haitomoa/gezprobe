@@ -11,7 +11,21 @@ env:
   XRAY_VERSION: v26.11.9
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - name: hub
+        run: python3 -m unittest discover -s hub -p 'test_*.py' -v
+      - name: tag == версия в Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "тег $GITHUB_REF_NAME, а в Cargo.toml $v"; exit 1; }
+
   build:
+    needs: test
     strategy:
       matrix:
         include:
@@ -69,5 +83,4 @@ jobs:
           ls -R art
           gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" \
             --notes "Черновик. Публикуется после подписи release.json владельцем." \
-            art/dist/x86_64-linux/* art/dist/x86_64-windows/* art/guard/* \
-            packaging/linux/install.sh packaging/windows/install.ps1 packaging/windows/install.cmd
+            art/dist/x86_64-linux/* art/dist/x86_64-windows/* art/guard/*

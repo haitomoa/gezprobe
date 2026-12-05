@@ -1,10 +1,11 @@
 //! gezprobe — работник: манифест → подписка → xray → проверки → отчёты.
 //!   gezprobe            бесконечный цикл (так его запускает сторож)
-//!   gezprobe --once     один цикл и выход (отладка, установщик)
+//!   gezprobe --once     один цикл и выход (отладка)
 use anyhow::{anyhow, bail, Context, Result};
 use gezprobe_common::{self as c, Config, Log};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -29,6 +30,9 @@ struct Checks {
     /// Ниже этой скорости (КБ/с) скачивание считается задушенным.
     #[serde(default = "d_min_kbps")]
     min_kbps: u64,
+    /// Потолок длительности всех проверок цикла; не успевшие цели — outcome "skipped".
+    #[serde(default = "d_budget")]
+    cycle_budget_sec: u64,
 }
 fn d_dl_url() -> String {
     "https://speed.cloudflare.com/__down?bytes=1000000".into()
@@ -47,6 +51,9 @@ fn d_timeout() -> u64 {
 }
 fn d_min_kbps() -> u64 {
     32
+}
+fn d_budget() -> u64 {
+    720
 }
 impl Default for Checks {
     fn default() -> Self {
@@ -93,31 +100,45 @@ fn default_manifest() -> Manifest {
     serde_json::from_value(json!({"seq": 0})).unwrap()
 }
 
-/// Сохранённый манифест + попытка обновить. Принимается только подписанный и с seq ≥ текущего.
+/// Решение по манифесту: (что использовать, сохранить ли полученный). Старее сохранённого — не принимается.
+fn choose_manifest(cached: Option<Manifest>, fetched: Option<Manifest>) -> (Manifest, bool) {
+    match (cached, fetched) {
+        (Some(c), Some(f)) if f.seq < c.seq => (c, false),
+        (_, Some(f)) => (f, true),
+        (Some(c), None) => (c, false),
+        (None, None) => (default_manifest(), false),
+    }
+}
+
 fn refresh_manifest(cfg: &Config, log: &Log) -> Manifest {
     let path = c::home().join("manifest.json");
-    let cached: Option<Manifest> = fs::read(&path).ok().and_then(|raw| c::open_envelope(&raw).ok());
-    let boot: c::Bootstrap = fs::read(c::home().join("bootstrap.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let cached: Option<Manifest> = fs::read(&path).ok().and_then(|raw| c::open_envelope(&raw, "manifest").ok());
+    let boot = c::load_bootstrap();
     let cached_urls = cached.as_ref().map(|m| m.manifest_urls.clone()).unwrap_or_default();
     let urls = c::merge_urls(&[&cached_urls, &boot.manifest_urls, &cfg.manifest_urls]);
-    match c::fetch_first(&urls).and_then(|(u, raw)| Ok((u, c::open_envelope::<Manifest>(&raw)?, raw))) {
+    let cur = cached.as_ref().map(|m| m.seq).unwrap_or(0);
+    let fetched = match c::fetch_first(&urls).and_then(|(u, raw)| Ok((u, c::open_envelope::<Manifest>(&raw, "manifest")?, raw))) {
         Ok((u, m, raw)) => {
-            let cur = cached.as_ref().map(|m| m.seq).unwrap_or(0);
-            if m.seq >= cur {
-                if m.seq > cur {
-                    log.line(&format!("манифест seq {} (было {cur}) с {u}", m.seq));
-                }
-                let _ = c::write_atomic(&path, &raw);
-                return m;
+            if m.seq > cur {
+                log.line(&format!("манифест seq {} (было {cur}) с {u}", m.seq));
+            } else if m.seq < cur {
+                log.line(&format!("манифест с {u} старее сохранённого ({} < {cur}) — игнор", m.seq));
             }
-            log.line(&format!("манифест с {u} старее сохранённого ({} < {cur}) — игнор", m.seq));
+            Some((m, raw))
         }
-        Err(e) => log.line(&format!("манифест не обновлён: {e:#}")),
+        Err(e) => {
+            log.line(&format!("манифест не обновлён: {e:#}"));
+            None
+        }
+    };
+    let raw = fetched.as_ref().map(|(_, r)| r.clone());
+    let (m, persist) = choose_manifest(cached, fetched.map(|(m, _)| m));
+    if persist {
+        if let Some(raw) = raw {
+            let _ = c::write_atomic(&path, &raw);
+        }
     }
-    cached.unwrap_or_else(default_manifest)
+    m
 }
 
 // ---------------------------------------------------------------- подписка → цели
@@ -132,12 +153,12 @@ struct Target {
     main_tag: String,
 }
 
-fn rename_tags(v: &mut Value, map: &std::collections::HashMap<String, String>) {
+fn rename_tags(v: &mut Value, map: &HashMap<String, String>) {
     match v {
         Value::Object(o) => {
             for (k, val) in o.iter_mut() {
                 if (k == "tag" || k == "dialerProxy") && val.is_string() {
-                    if let Some(n) = map.get(val.as_str().unwrap()) {
+                    if let Some(n) = map.get(val.as_str().unwrap_or_default()) {
                         *val = Value::String(n.clone());
                     }
                 } else {
@@ -155,57 +176,51 @@ fn targets_from_sub(sub: &Value, m: &Manifest) -> Vec<Target> {
     let Some(arr) = sub.as_array() else { return out };
     for (i, cfg) in arr.iter().enumerate() {
         let name = cfg["remarks"].as_str().unwrap_or("?").to_string();
-        if m.skip_remarks.iter().any(|s| name.contains(s.as_str())) {
+        if m.skip_remarks.iter().any(|s| name.contains(s.as_str())) || cfg["routing"].get("balancers").is_some() {
             continue;
         }
-        if cfg["routing"].get("balancers").is_some() {
-            continue;
-        }
-        let obs: Vec<Value> = cfg["outbounds"]
+        let mut obs: Vec<Value> = cfg["outbounds"]
             .as_array()
             .cloned()
             .unwrap_or_default()
             .into_iter()
             .filter(|o| !matches!(o["protocol"].as_str(), Some("freedom") | Some("blackhole") | Some("dns")))
             .collect();
-        let Some(main) = obs.iter().find(|o| o["tag"] == "proxy").or(obs.first()) else { continue };
-        let main_old = main["tag"].as_str().unwrap_or("proxy").to_string();
-        let proto = main["protocol"].as_str().unwrap_or("?").to_string();
-        let s = &main["settings"];
-        let (addr, port) = if let Some(v) = s["vnext"].get(0) {
-            (v["address"].as_str().unwrap_or("").to_string(), v["port"].as_u64().unwrap_or(0) as u16)
-        } else if let Some(v) = s["servers"].get(0) {
-            (v["address"].as_str().unwrap_or("").to_string(), v["port"].as_u64().unwrap_or(0) as u16)
-        } else {
-            (s["address"].as_str().unwrap_or("").to_string(), s["port"].as_u64().unwrap_or(0) as u16)
-        };
-        let net = main["streamSettings"]["network"].as_str().unwrap_or("tcp");
-        let udp = matches!(net, "hysteria" | "kcp" | "quic") || proto == "hysteria" || proto == "wireguard";
-        let mut map = std::collections::HashMap::new();
-        for o in &obs {
-            if let Some(t) = o["tag"].as_str() {
-                map.insert(t.to_string(), format!("h{i}-{t}"));
+        // у исходящего без tag — выдать свой, чтобы на него можно было сослаться
+        for (j, o) in obs.iter_mut().enumerate() {
+            if o.is_object() && !o["tag"].is_string() {
+                o["tag"] = Value::String(format!("untagged-{j}"));
             }
         }
+        let Some(main) = obs.iter().find(|o| o["tag"] == "proxy").or(obs.first()) else { continue };
+        let main_old = main["tag"].as_str().unwrap_or_default().to_string();
+        let proto = main["protocol"].as_str().unwrap_or("?").to_string();
+        let s = &main["settings"];
+        let ep = s["vnext"].get(0).or(s["servers"].get(0)).unwrap_or(s);
+        let addr = ep["address"].as_str().unwrap_or("").to_string();
+        let port = ep["port"].as_u64().unwrap_or(0) as u16;
+        let net = main["streamSettings"]["network"].as_str().unwrap_or("tcp").to_string();
+        let udp = matches!(net.as_str(), "hysteria" | "kcp" | "quic") || proto == "hysteria" || proto == "wireguard";
+        let map: HashMap<String, String> = obs
+            .iter()
+            .filter_map(|o| o["tag"].as_str().map(|t| (t.to_string(), format!("h{i}-{t}"))))
+            .collect();
+        let Some(main_tag) = map.get(&main_old).cloned() else { continue };
         let mut obs2 = obs.clone();
         obs2.iter_mut().for_each(|o| rename_tags(o, &map));
         out.push(Target {
             name,
             proto: format!("{proto}/{net}"),
-            tcp_entry: if udp { None } else { Some((addr.clone(), port)) },
+            tcp_entry: if udp || addr.is_empty() { None } else { Some((addr.clone(), port)) },
             entry: format!("{addr}:{port}"),
             outbounds: obs2,
-            main_tag: map[&main_old].clone(),
+            main_tag,
         });
     }
     out
 }
 
 // ---------------------------------------------------------------- xray
-
-fn free_port() -> Result<u16> {
-    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
-}
 
 struct Xray {
     child: Child,
@@ -215,19 +230,6 @@ impl Drop for Xray {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = fs::remove_file(c::home().join("run").join("xray.pid"));
-    }
-}
-
-/// xray, оставшийся от прерванного цикла (сторож убил работника посреди проверки), — добить.
-fn kill_stale_xray(run: &std::path::Path) {
-    let pidf = run.join("xray.pid");
-    if let Ok(pid) = fs::read_to_string(&pidf) {
-        let pid = pid.trim().to_string();
-        #[cfg(windows)]
-        let _ = Command::new("taskkill").args(["/F", "/PID", &pid]).output();
-        #[cfg(not(windows))]
-        let _ = Command::new("kill").args(["-9", &pid]).output();
-        let _ = fs::remove_file(&pidf);
     }
 }
 
@@ -242,13 +244,13 @@ fn xray_path() -> PathBuf {
 }
 
 fn start_xray(targets: &[Target]) -> Result<(Xray, Vec<u16>)> {
+    // порты занимаем все сразу и держим до запуска — иначе два одинаковых или чужой процесс
+    let listeners: Vec<TcpListener> = (0..targets.len()).map(|_| TcpListener::bind("127.0.0.1:0")).collect::<Result<_, _>>()?;
+    let ports: Vec<u16> = listeners.iter().map(|l| l.local_addr().map(|a| a.port())).collect::<Result<_, _>>()?;
     let mut inbounds = vec![];
     let mut outbounds = vec![];
     let mut rules = vec![];
-    let mut ports = vec![];
-    for (i, t) in targets.iter().enumerate() {
-        let p = free_port()?;
-        ports.push(p);
+    for (i, (t, p)) in targets.iter().zip(&ports).enumerate() {
         inbounds.push(json!({"tag": format!("in-{i}"), "listen": "127.0.0.1", "port": p,
                              "protocol": "socks", "settings": {"udp": false}}));
         outbounds.extend(t.outbounds.iter().cloned());
@@ -259,7 +261,7 @@ fn start_xray(targets: &[Target]) -> Result<(Xray, Vec<u16>)> {
                      "routing": {"rules": rules}});
     let run = c::home().join("run");
     fs::create_dir_all(&run)?;
-    kill_stale_xray(&run);
+    c::kill_pidfile(&run.join("xray.pid"), "xray");
     let path = run.join("xray.json");
     fs::write(&path, serde_json::to_vec_pretty(&cfg)?)?;
     let xlog = fs::File::create(c::home().join("log").join("xray.log"))?;
@@ -270,15 +272,13 @@ fn start_xray(targets: &[Target]) -> Result<(Xray, Vec<u16>)> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    drop(listeners);
     let child = cmd.spawn().with_context(|| format!("не запустился {}", xray_path().display()))?;
     let _ = fs::write(run.join("xray.pid"), child.id().to_string());
     let mut x = Xray { child };
     let t0 = Instant::now();
     for p in &ports {
-        loop {
-            if TcpStream::connect(("127.0.0.1", *p)).is_ok() {
-                break;
-            }
+        while TcpStream::connect(("127.0.0.1", *p)).is_err() {
             if let Ok(Some(st)) = x.child.try_wait() {
                 bail!("xray завершился: {st} (см. log/xray.log)");
             }
@@ -288,7 +288,6 @@ fn start_xray(targets: &[Target]) -> Result<(Xray, Vec<u16>)> {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    let _ = &mut x;
     Ok((x, ports))
 }
 
@@ -315,12 +314,30 @@ struct Res {
     err: String,
 }
 
+/// Исходы, которые доказывают, что сеть и сама программа работают.
+fn is_working(outcome: &str) -> bool {
+    matches!(outcome, "ok" | "flaky" | "throttled" | "site_error")
+}
+
+fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let mut a: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    a.sort_by_key(|x| x.is_ipv6()); // IPv4 первым: у многих домашних сетей нет IPv6-маршрута
+    if a.is_empty() {
+        bail!("DNS: нет адреса");
+    }
+    Ok(a)
+}
+
 fn tcp_check(host: &str, port: u16) -> Result<u64> {
     let t = Instant::now();
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
-    let a = addrs.first().ok_or_else(|| anyhow!("DNS: нет адреса"))?;
-    TcpStream::connect_timeout(a, Duration::from_secs(5))?;
-    Ok(t.elapsed().as_millis() as u64)
+    let mut last = anyhow!("нет адресов");
+    for a in resolve(host, port)?.iter().take(3) {
+        match TcpStream::connect_timeout(a, Duration::from_secs(5)) {
+            Ok(_) => return Ok(t.elapsed().as_millis() as u64),
+            Err(e) => last = anyhow!("{a}: {e}"),
+        }
+    }
+    Err(last)
 }
 
 fn client_via(port: u16, timeout: u64) -> Result<reqwest::blocking::Client> {
@@ -332,14 +349,31 @@ fn client_via(port: u16, timeout: u64) -> Result<reqwest::blocking::Client> {
         .build()?)
 }
 
-/// Скачать через туннель: (ttfb, байты, мс, ошибка).
-fn download(cl: &reqwest::blocking::Client, url: &str) -> (Option<u64>, u64, u64, String) {
+fn short(e: &dyn std::fmt::Display) -> String {
+    format!("{e:#}").chars().take(300).collect()
+}
+
+struct Dl {
+    ttfb: Option<u64>,
+    bytes: u64,
+    ms: u64,
+    status: Option<u16>,
+    err: String,
+}
+
+fn download(cl: &reqwest::blocking::Client, url: &str) -> Dl {
     let t = Instant::now();
     let mut resp = match cl.get(url).send() {
         Ok(r) => r,
-        Err(e) => return (None, 0, t.elapsed().as_millis() as u64, short(&e)),
+        Err(e) => {
+            return Dl { ttfb: None, bytes: 0, ms: t.elapsed().as_millis() as u64, status: None, err: short(&e.without_url()) }
+        }
     };
     let ttfb = t.elapsed().as_millis() as u64;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Dl { ttfb: Some(ttfb), bytes: 0, ms: ttfb, status: Some(status), err: format!("HTTP {status}") };
+    }
     let mut buf = [0u8; 16384];
     let mut total = 0u64;
     let mut err = String::new();
@@ -353,12 +387,7 @@ fn download(cl: &reqwest::blocking::Client, url: &str) -> (Option<u64>, u64, u64
             }
         }
     }
-    (Some(ttfb), total, t.elapsed().as_millis() as u64, err)
-}
-
-fn short(e: &dyn std::fmt::Display) -> String {
-    let s = format!("{e:#}");
-    s.chars().take(300).collect()
+    Dl { ttfb: Some(ttfb), bytes: total, ms: t.elapsed().as_millis() as u64, status: Some(status), err }
 }
 
 fn check_target(t: &Target, port: u16, ck: &Checks) -> Res {
@@ -382,22 +411,27 @@ fn check_target(t: &Target, port: u16, ck: &Checks) -> Res {
             return r;
         }
     };
-    let (ttfb, bytes, ms, err) = download(&cl, &ck.download_url);
-    r.ttfb_ms = ttfb;
-    r.bytes = bytes;
-    r.dl_ms = Some(ms);
-    r.kbps = if ms > 0 { bytes * 1000 / ms / 1024 } else { 0 };
-    r.err = err;
-    if let Ok(sc) = client_via(port, 10) {
-        for _ in 0..ck.series {
-            if sc.get(&ck.series_url).send().map(|x| x.status().as_u16() < 500).unwrap_or(false) {
-                r.series_ok += 1;
+    let d = download(&cl, &ck.download_url);
+    r.ttfb_ms = d.ttfb;
+    r.bytes = d.bytes;
+    r.dl_ms = Some(d.ms);
+    r.kbps = if d.ms > 0 { d.bytes * 1000 / d.ms / 1024 } else { 0 };
+    r.err = d.err;
+    // туннель мёртв — серия ничего не добавит, а время цикла съест
+    if d.bytes > 0 || d.status.is_some() {
+        if let Ok(sc) = client_via(port, 10) {
+            for _ in 0..ck.series {
+                if sc.get(&ck.series_url).send().map(|x| x.status().as_u16() < 500).unwrap_or(false) {
+                    r.series_ok += 1;
+                }
             }
         }
     }
-    r.outcome = if bytes == 0 {
+    r.outcome = if d.status.map(|s| !(200..300).contains(&s)).unwrap_or(false) {
+        "site_error" // туннель работает, но тестовый сайт ответил ошибкой (429/403…)
+    } else if d.bytes == 0 {
         "tunnel_fail"
-    } else if bytes < ck.download_bytes * 95 / 100 || r.kbps < ck.min_kbps {
+    } else if d.bytes < ck.download_bytes * 95 / 100 || r.kbps < ck.min_kbps {
         "throttled"
     } else if r.series_ok < ck.series {
         "flaky"
@@ -420,21 +454,20 @@ fn check_extra(e: &Extra, ck: &Checks) -> Res {
             return r;
         }
     }
-    let addr = match (e.host.as_str(), e.port).to_socket_addrs().ok().and_then(|mut a| a.next()) {
-        Some(a) => a,
-        None => {
-            r.outcome = "error".into();
-            return r;
-        }
+    let Some(addr) = resolve(&e.host, e.port).ok().and_then(|a| a.into_iter().next()) else {
+        r.outcome = "error".into();
+        return r;
     };
-    let cl = reqwest::blocking::Client::builder()
+    let t = Instant::now();
+    let res = reqwest::blocking::Client::builder()
         .resolve(&e.sni, addr)
         .timeout(Duration::from_secs(ck.timeout_sec.min(20)))
         .danger_accept_invalid_certs(true)
         .user_agent("Mozilla/5.0")
-        .build();
-    let t = Instant::now();
-    match cl.map_err(anyhow::Error::from).and_then(|c| Ok(c.get(format!("https://{}:{}/", e.sni, e.port)).send()?)) {
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|cl| Ok(cl.get(format!("https://{}:{}/", e.sni, e.port)).send().map_err(|e| e.without_url())?));
+    match res {
         Ok(resp) => {
             r.ttfb_ms = Some(t.elapsed().as_millis() as u64);
             r.outcome = "ok".into();
@@ -450,64 +483,19 @@ fn check_extra(e: &Extra, ck: &Checks) -> Res {
 
 // ---------------------------------------------------------------- отчёты
 
-fn spool_dir() -> PathBuf {
-    c::home().join("spool")
-}
-
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq, Debug, Clone, Copy)]
 enum Delivery {
     /// Хоть один отчёт принят.
     Delivered,
-    /// Ни один адрес не ответил (нет сети/все заблокированы) — версия не виновата.
+    /// Наш приёмник ни разу не ответил (нет сети, блокировка, Cloudflare 5xx) — версия не виновата.
     NetworkDown,
-    /// Приёмник ответил отказом (4xx/5xx) — возможно, виновата версия.
+    /// Наш приёмник ответил 4xx — возможно, виновата версия.
     Rejected,
     /// Очередь пуста.
     Nothing,
 }
 
-fn deliver(cfg: &Config, m: &Manifest, log: &Log) -> Delivery {
-    let dir = spool_dir();
-    let mut files: Vec<_> = fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-    files.sort();
-    let boot: c::Bootstrap = fs::read(c::home().join("bootstrap.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let urls = c::merge_urls(&[&m.report_urls, &boot.report_urls, &cfg.report_urls]);
-    let http = c::http();
-    let mut delivered = false;
-    let mut rejected = false;
-    let mut tried = false;
-    for f in files {
-        let age = fs::metadata(&f).and_then(|x| x.modified()).ok().and_then(|t| t.elapsed().ok());
-        if age.map(|a| a > Duration::from_secs(7 * 86400)).unwrap_or(false) {
-            let _ = fs::remove_file(&f);
-            continue;
-        }
-        let Ok(body) = fs::read(&f) else { continue };
-        let mut sent = false;
-        tried = true;
-        for u in &urls {
-            let r = http.post(u).bearer_auth(&cfg.token).header("Content-Type", "application/json").body(body.clone()).send();
-            match r {
-                Ok(x) if x.status().is_success() => {
-                    sent = true;
-                    break;
-                }
-                Ok(x) => {
-                    rejected = true;
-                    log.line(&format!("отчёт → {u}: HTTP {}", x.status()))
-                }
-                Err(e) => log.line(&format!("отчёт → {u}: {}", short(&e))),
-            }
-        }
-        if !sent {
-            break; // связи нет — остальное позже, порядок сохраняем
-        }
-        let _ = fs::remove_file(&f);
-        delivered = true;
-    }
+fn classify(delivered: bool, rejected: bool, tried: bool) -> Delivery {
     match (delivered, rejected, tried) {
         (true, _, _) => Delivery::Delivered,
         (false, true, _) => Delivery::Rejected,
@@ -516,47 +504,120 @@ fn deliver(cfg: &Config, m: &Manifest, log: &Log) -> Delivery {
     }
 }
 
-#[cfg(windows)]
-fn defender_state() -> Value {
-    let home = c::home().display().to_string();
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-Command", "(Get-MpPreference).ExclusionPath -join ';'; (Get-MpComputerStatus).RealTimeProtectionEnabled"])
-        .output();
-    match out {
-        Ok(o) => {
-            let s = String::from_utf8_lossy(&o.stdout).to_string();
-            json!({"exclusion": s.to_lowercase().contains(&home.to_lowercase()), "raw": s.trim()})
-        }
-        Err(e) => json!({"error": e.to_string()}),
+/// Можно ли считать версию здоровой по итогам цикла.
+/// NetworkDown засчитывается, только если хоть одна проверка прошла — значит, сеть у самой программы работает.
+fn marks_healthy(d: Delivery, any_working: bool) -> bool {
+    match d {
+        Delivery::Delivered => true,
+        Delivery::NetworkDown => any_working,
+        Delivery::Rejected | Delivery::Nothing => false,
     }
 }
-#[cfg(not(windows))]
-fn defender_state() -> Value {
-    Value::Null
+
+fn spool_dir() -> PathBuf {
+    c::home().join("spool")
+}
+
+fn deliver(cfg: &Config, m: &Manifest, log: &Log) -> Delivery {
+    let dir = spool_dir();
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "json").unwrap_or(false)).collect())
+        .unwrap_or_default();
+    files.sort();
+    let boot = c::load_bootstrap();
+    let urls = c::merge_urls(&[&m.report_urls, &boot.report_urls, &cfg.report_urls]);
+    let http = c::http();
+    let (mut delivered, mut rejected, mut tried) = (false, false, false);
+    for f in files.into_iter().take(200) {
+        let age = fs::metadata(&f).and_then(|x| x.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.map(|a| a > Duration::from_secs(7 * 86400)).unwrap_or(false) {
+            let _ = fs::remove_file(&f);
+            continue;
+        }
+        let Ok(body) = fs::read(&f) else { continue };
+        tried = true;
+        let mut sent = false;
+        let mut hub_refused = false;
+        for u in &urls {
+            match http.post(u).bearer_auth(&cfg.token).header("Content-Type", "application/json").body(body.clone()).send() {
+                Ok(x) if x.status().is_success() => {
+                    sent = true;
+                    break;
+                }
+                Ok(x) => {
+                    let ours = x.headers().contains_key(c::HUB_HEADER);
+                    log.line(&format!("отчёт → {u}: HTTP {}{}", x.status(), if ours { "" } else { " (не приёмник)" }));
+                    if ours && x.status().is_client_error() {
+                        hub_refused = true;
+                    }
+                }
+                Err(e) => log.line(&format!("отчёт → {u}: {}", short(&e.without_url()))),
+            }
+        }
+        if sent {
+            let _ = fs::remove_file(&f);
+            delivered = true;
+        } else if hub_refused {
+            // приёмник отвергает именно этот файл — убрать с дороги, иначе встанет вся очередь
+            rejected = true;
+            let bad = dir.join("rejected");
+            let _ = fs::create_dir_all(&bad);
+            let _ = fs::rename(&f, bad.join(f.file_name().unwrap_or_default()));
+        } else {
+            break; // связи нет — остальное позже, порядок сохраняем
+        }
+    }
+    classify(delivered, rejected, tried)
+}
+
+/// Пульс для сторожа: работник не завис (сторож перезапустит, если файл давно не обновлялся).
+fn beat() {
+    let run = c::home().join("run");
+    let _ = fs::create_dir_all(&run);
+    let _ = fs::write(run.join("heartbeat"), c::now().to_string());
+}
+
+/// Состояние сторожа (текущая/предыдущая/плохие версии) — в отчёт, чтобы видеть откаты.
+fn guard_state() -> Value {
+    fs::read(c::home().join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
 }
 
 // ---------------------------------------------------------------- цикл
 
 fn cycle(cfg: &Config, log: &Log) -> Result<Manifest> {
+    beat();
     let m = refresh_manifest(cfg, log);
     let t0 = Instant::now();
     let sub_url = format!("{}/json", cfg.subscription_url.trim_end_matches('/'));
     let mut sub_err = String::new();
-    let sub: Option<Value> = match c::http().get(&sub_url).send().and_then(|r| r.error_for_status()).and_then(|r| r.json()) {
+    let sub: Option<Value> = match c::http()
+        .get(&sub_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json())
+        .map_err(|e| e.without_url())
+    {
         Ok(v) => Some(v),
         Err(e) => {
-            sub_err = short(&e);
+            sub_err = short(&e); // без URL: ссылка подписки — это учётные данные
             None
         }
     };
     let sub_ms = t0.elapsed().as_millis() as u64;
     let targets = sub.as_ref().map(|s| targets_from_sub(s, &m)).unwrap_or_default();
+    let budget = Duration::from_secs(m.checks.cycle_budget_sec);
     let mut results = vec![];
     if !targets.is_empty() {
         match start_xray(&targets) {
             Ok((_x, ports)) => {
                 for (t, p) in targets.iter().zip(ports) {
-                    let r = check_target(t, p, &m.checks);
+                    beat();
+                    let r = if t0.elapsed() > budget {
+                        Res { name: t.name.clone(), kind: "xray".into(), proto: t.proto.clone(), entry: t.entry.clone(),
+                              outcome: "skipped".into(), err: "не хватило времени цикла".into(), ..Default::default() }
+                    } else {
+                        check_target(t, p, &m.checks)
+                    };
                     log.line(&format!("{} [{}] {} {} КБ/с серия {}/{} {}", r.name, r.proto, r.outcome, r.kbps,
                                       r.series_ok, r.series_n, r.err));
                     results.push(r);
@@ -566,26 +627,29 @@ fn cycle(cfg: &Config, log: &Log) -> Result<Manifest> {
         }
     }
     for e in &m.extra {
+        beat();
         let r = check_extra(e, &m.checks);
         log.line(&format!("{} [tls] {} {}", r.name, r.outcome, r.err));
         results.push(r);
     }
+    let any_working = results.iter().any(|r| is_working(&r.outcome));
     let report = json!({
         "probe_id": cfg.probe_id, "version": c::VERSION, "platform": c::platform(), "ts": c::now(),
         "manifest_seq": m.seq,
         "sub": {"ok": sub.is_some(), "ms": sub_ms, "err": sub_err, "hosts": targets.len()},
-        "results": results, "defender": defender_state(), "log_tail": log.tail(3000),
+        "results": results, "guard": guard_state(), "log_tail": log.tail(3000),
     });
     fs::create_dir_all(spool_dir())?;
-    c::write_atomic(&spool_dir().join(format!("{}.json", c::now())), &serde_json::to_vec(&report)?)?;
+    if let Err(e) = c::write_atomic(&spool_dir().join(format!("{}.json", c::now())), &serde_json::to_vec(&report)?) {
+        log.line(&format!("очередь: не записать отчёт ({e:#})"));
+    }
     let d = deliver(cfg, &m, log);
-    // Отметка для сторожа: цикл дошёл до конца, и отчёт либо принят, либо не ушёл из-за сети (версия не виновата).
-    // Отказ приёмника (Rejected) отметку не даёт — тогда новая версия откатится.
-    if matches!(d, Delivery::Delivered | Delivery::NetworkDown) {
+    if marks_healthy(d, any_working) {
         let _ = fs::write(c::home().join(format!("healthy-{}", c::VERSION)), c::now().to_string());
     } else {
-        log.line(&format!("отчёт: {d:?}"));
+        log.line(&format!("отметки «жива» нет: доставка {d:?}, рабочих проверок {any_working}"));
     }
+    beat();
     Ok(m)
 }
 
@@ -610,6 +674,72 @@ fn main() {
         if once {
             break;
         }
-        std::thread::sleep(Duration::from_secs(interval));
+        // спим кусками, обновляя пульс: длинный interval не должен выглядеть как зависание
+        let until = Instant::now() + Duration::from_secs(interval);
+        while Instant::now() < until {
+            beat();
+            std::thread::sleep(Duration::from_secs(60).min(until.saturating_duration_since(Instant::now())));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn man(seq: u64) -> Manifest {
+        serde_json::from_value(json!({"seq": seq})).unwrap()
+    }
+
+    #[test]
+    fn manifest_anti_rollback() {
+        let (m, p) = choose_manifest(Some(man(10)), Some(man(9)));
+        assert_eq!((m.seq, p), (10, false));
+        let (m, p) = choose_manifest(Some(man(10)), Some(man(10)));
+        assert_eq!((m.seq, p), (10, true));
+        let (m, p) = choose_manifest(Some(man(10)), Some(man(11)));
+        assert_eq!((m.seq, p), (11, true));
+        let (m, p) = choose_manifest(Some(man(10)), None);
+        assert_eq!((m.seq, p), (10, false));
+        let (m, p) = choose_manifest(None, None);
+        assert_eq!((m.seq, m.interval_sec, m.skip_remarks.clone(), p), (0, 600, vec!["Авто".to_string()], false));
+    }
+
+    #[test]
+    fn delivery_and_health() {
+        assert_eq!(classify(true, true, true), Delivery::Delivered);
+        assert_eq!(classify(false, true, true), Delivery::Rejected);
+        assert_eq!(classify(false, false, true), Delivery::NetworkDown);
+        assert_eq!(classify(false, false, false), Delivery::Nothing);
+        assert!(marks_healthy(Delivery::Delivered, false));
+        assert!(marks_healthy(Delivery::NetworkDown, true));
+        assert!(!marks_healthy(Delivery::NetworkDown, false)); // сломанная сеть у самой сборки
+        assert!(!marks_healthy(Delivery::Rejected, true));
+        assert!(!marks_healthy(Delivery::Nothing, true));
+    }
+
+    #[test]
+    fn subscription_parsing_is_robust() {
+        let sub = json!([
+            {"remarks": "⚡ Авто", "routing": {"balancers": []}, "outbounds": [{"tag": "proxy", "protocol": "vless"}]},
+            {"remarks": "ok", "outbounds": [
+                {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "a.example", "port": 443}]},
+                 "streamSettings": {"network": "xhttp", "sockopt": {"dialerProxy": "chain"}}},
+                {"tag": "chain", "protocol": "vless"},
+                {"tag": "direct", "protocol": "freedom"}]},
+            {"remarks": "hy", "outbounds": [{"tag": "proxy", "protocol": "hysteria",
+                 "settings": {"address": "b.example", "port": 24000}, "streamSettings": {"network": "hysteria"}}]},
+            {"remarks": "без tag", "outbounds": [{"protocol": "trojan", "settings": {"servers": [{"address": "c", "port": 1}]}}]},
+            {"remarks": "пусто", "outbounds": []},
+            "мусор"
+        ]);
+        let t = targets_from_sub(&sub, &default_manifest());
+        let names: Vec<&str> = t.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, vec!["ok", "hy", "без tag"]);
+        assert_eq!(t[0].main_tag, "h1-proxy");
+        assert_eq!(t[0].outbounds[0]["streamSettings"]["sockopt"]["dialerProxy"], "h1-chain");
+        assert_eq!(t[0].tcp_entry, Some(("a.example".to_string(), 443)));
+        assert_eq!(t[1].tcp_entry, None); // UDP
+        assert_eq!(t[2].main_tag, "h3-untagged-0");
     }
 }

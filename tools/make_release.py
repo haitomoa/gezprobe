@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Собрать подписанный release.json из каталога сборки.
 
-    make_release.py <dist> <version> <priv.pem> [--min-guard X.Y.Z] [--bootstrap bootstrap.json]
+    make_release.py <dist> <version> <priv.pem> [--min-guard X.Y.Z] [--bootstrap bootstrap.json] [--guard-dir DIR]
 
 <dist>/<платформа>/ — файлы платформы (x86_64-linux: gezprobe, xray; x86_64-windows: gezprobe.exe, xray.exe).
 Пишет <dist>/flat/: все файлы плоско + release.json (конверт) — это и выкладывать (GitHub Release, зеркало /dl).
@@ -12,8 +12,11 @@ from cryptography.hazmat.primitives import serialization as S
 
 ap = argparse.ArgumentParser()
 ap.add_argument("dist"); ap.add_argument("version"); ap.add_argument("key")
-ap.add_argument("--min-guard"); ap.add_argument("--bootstrap")
+ap.add_argument("--min-guard"); ap.add_argument("--bootstrap"); ap.add_argument("--guard-dir")
 a = ap.parse_args()
+import re
+if not re.fullmatch(r"\d+\.\d+\.\d+", a.version):
+    sys.exit(f"версия {a.version!r} не X.Y.Z")
 flat = os.path.join(a.dist, "flat"); os.makedirs(flat, exist_ok=True)
 files = {}
 for plat in sorted(os.listdir(a.dist)):
@@ -28,7 +31,19 @@ for plat in sorted(os.listdir(a.dist)):
         if os.path.exists(os.path.join(flat, name)):
             sys.exit(f"имя {name} уже занято другой платформой")
         shutil.copy2(p, os.path.join(flat, name))
-rel = {"version": a.version, "files": files,
+def desc(p):
+    data = open(p, "rb").read()
+    return {"name": os.path.basename(p), "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+# сторож — для установщиков (сверяют sha256), сам себя не обновляет
+guard = {}
+if a.guard_dir:
+    for plat, name in (("x86_64-linux", "gezprobe-guard"), ("x86_64-windows", "gezprobe-guard.exe")):
+        p = os.path.join(a.guard_dir, name)
+        if os.path.exists(p):
+            guard[plat] = desc(p)
+            shutil.copy2(p, os.path.join(flat, name))
+rel = {"type": "release", "version": a.version, "files": files, "guard": guard,
        "bootstrap": json.load(open(a.bootstrap)) if a.bootstrap else {}}
 if a.min_guard:
     rel["min_guard"] = a.min_guard
