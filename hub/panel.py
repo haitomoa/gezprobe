@@ -290,7 +290,8 @@ def login_finish(store, body):
 FAIL = ("no_tcp", "tunnel_fail", "error")
 
 
-def dashboard_data(conn, known_probes, hours):
+def dashboard_data(conn, known_probes, hours, meta=None):
+    meta = meta or {}
     now = int(time.time())
     since = now - hours * 3600
     probes = []
@@ -309,6 +310,8 @@ def dashboard_data(conn, known_probes, hours):
                                  "bad": list((g.get("bad_until") or {}).keys())}})
     seen = {p["id"] for p in probes}
     probes += [{"id": p, "last": None} for p in sorted(known_probes) if p not in seen]
+    for p in probes:  # проба вне РФ — контроль доступности сервера, не показатель блокировок
+        p["abroad"] = bool((meta.get(p["id"]) or {}).get("abroad"))
     series = {}
     vpn_marks = {}
     for pid, recv, vpn in conn.execute("SELECT probe, recv, vpn FROM reports WHERE recv >= ? AND vpn = 1 ORDER BY recv", (since,)):

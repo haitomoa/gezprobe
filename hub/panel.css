@@ -119,3 +119,8 @@ main { padding: 18px clamp(12px, 3vw, 32px) 40px; max-width: 1400px; }
   .verdict { animation: settle .5s ease-out both; }
   @keyframes settle { from { opacity: 0; transform: translateY(6px); } }
 }
+
+/* пробы вне РФ — контроль, приглушены */
+.where { display: block; color: var(--muted); font-size: 12px; font-style: italic; }
+.matrix th.abroad, .matrix td.abroad { background: #EEF1F4; }
+.matrix td.abroad .mini { opacity: .55; }

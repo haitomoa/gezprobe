@@ -38,6 +38,15 @@ CODE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 LOCK = threading.Lock()
 _panel = None
 OUR_NETS_FILE = os.path.join(DIR, "our-nets.txt")
+META_FILE = os.path.join(DIR, "probe-meta.json")
+
+
+def probe_meta():
+    """Пометки проб: {"id": {"abroad": true}} — проба вне РФ, в общий вердикт не входит."""
+    try:
+        return json.load(open(META_FILE))
+    except (FileNotFoundError, ValueError):
+        return {}
 
 
 def our_nets():
@@ -196,7 +205,7 @@ class H(BaseHTTPRequestHandler):
             hours = min(max(int((q.get("hours") or ["24"])[0] or 24), 1), 168)
             c = db()
             try:
-                data = p.dashboard_data(c, probes().keys(), hours)
+                data = p.dashboard_data(c, probes().keys(), hours, probe_meta())
             finally:
                 c.close()
             return self.panel_json(200, data)
@@ -432,6 +441,13 @@ def main(a):
                 print(f"{kid}  {k['name']}  добавлен {time.strftime('%d.%m.%Y', time.localtime(k['added']))}  вход: {used}")
             if not keys:
                 print("ключей нет — привязать: panel-invite")
+    elif a[:1] == ["probe-abroad"] and len(a) in (2, 3):
+        m = probe_meta()
+        m.setdefault(a[1], {})["abroad"] = a[2:3] != ["off"]
+        with open(META_FILE + ".tmp", "w") as f:
+            json.dump(m, f, ensure_ascii=False, indent=1)
+        os.replace(META_FILE + ".tmp", META_FILE)
+        print(f"{a[1]}: {'вне РФ — в общий вердикт не входит' if m[a[1]]['abroad'] else 'в РФ — учитывается'}")
     elif a[:1] == ["history"] and len(a) >= 2:
         history(a[1], a[2] if len(a) > 2 else 24)
     else:

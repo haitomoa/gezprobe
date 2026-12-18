@@ -112,8 +112,10 @@ function plural(n, one, few, many) {
 
 function verdict(d) {
   const v = $("verdict");
-  const vpnOn = d.probes.filter((p) => p.last && d.now - p.last < SILENT_AFTER && p.vpn);
-  const live = d.probes.filter((p) => p.last && d.now - p.last < SILENT_AFTER && !p.vpn);
+  const fresh = (p) => p.last && d.now - p.last < SILENT_AFTER;
+  const vpnOn = d.probes.filter((p) => fresh(p) && p.vpn && !p.abroad);
+  const live = d.probes.filter((p) => fresh(p) && !p.vpn && !p.abroad);
+  const control = d.probes.filter((p) => fresh(p) && !p.vpn && p.abroad);
   const silent = d.probes.filter((p) => !p.last || d.now - p.last >= SILENT_AFTER);
   const broken = new Map(); // вход → пробы, у которых он не работает
   let total = new Set();
@@ -127,13 +129,23 @@ function verdict(d) {
   }
   v.className = "verdict" + (broken.size || !live.length ? " bad" : "");
   v.textContent = "";
-  if (!live.length) v.append(vpnOn.length ? "Все пробы сейчас за VPN — проверять нечем." : "Ни одна проба не отчитывалась последний час.");
-  else if (!broken.size) v.append(`Все ${total.size} ${plural(total.size, "вход работает", "входа работают", "входов работают")} у ${live.length} ${plural(live.length, "пробы", "проб", "проб")}.`);
+  if (!live.length) v.append(vpnOn.length ? "Все пробы в РФ сейчас за VPN — проверять нечем." : "Ни одна проба в РФ не отчитывалась последний час.");
+  else if (!broken.size) v.append(`Из России все ${total.size} ${plural(total.size, "вход работает", "входа работают", "входов работают")} у ${live.length} ${plural(live.length, "пробы", "проб", "проб")}.`);
   else {
     const who = (ids) => ids.length === live.length ? (live.length > 1 ? "у всех проб" : `у ${ids[0]}`) : `у ${ids.join(", ")}`;
     const items = [...broken].map(([n, ids]) => `${clean(n)} (${who(ids)})`);
-    v.append(`Не ${plural(broken.size, "работает", "работают", "работают")} ${broken.size} из ${total.size} ${plural(total.size, "входа", "входов", "входов")}`);
+    v.append(`Из России не ${plural(broken.size, "работает", "работают", "работают")} ${broken.size} из ${total.size} ${plural(total.size, "входа", "входов", "входов")}`);
     v.append(el("small", null, items.join(" · ")));
+  }
+  if (control.length) {
+    const down = new Set();
+    for (const p of control) for (const [name, t] of Object.entries(d.series[p.id] || {})) {
+      const last = t.points[t.points.length - 1];
+      if (last && last[0] >= p.last - 60 && CLS[last[1]] === "fail") down.add(clean(name));
+    }
+    v.append(el("small", null, down.size
+      ? `Вне РФ (${control.map((p) => p.id).join(", ")}) тоже не работают: ${[...down].join(", ")} — похоже, сломан сам сервер.`
+      : `Вне РФ (${control.map((p) => p.id).join(", ")}) — всё работает: серверы живы.`));
   }
   if (vpnOn.length) v.append(el("small", null, `Не учитываются — на ПК работает VPN: ${vpnOn.map((p) => p.id).join(", ")}.`));
   if (silent.length) v.append(el("small", null, `Молчат: ${silent.map((p) => p.last ? `${p.id} (${ago(p.last, d.now)})` : `${p.id} (ни разу не отчитывалась)`).join(", ")}.`));
@@ -180,7 +192,7 @@ function render(d) {
   const box = $("probes");
   box.textContent = "";
   // сначала пробы с отчётами, без отчётов — в конце
-  const probes = [...d.probes].sort((a, b) => (!a.last - !b.last) || a.id.localeCompare(b.id));
+  const probes = [...d.probes].sort((a, b) => (!a.last - !b.last) || (a.abroad - b.abroad) || a.id.localeCompare(b.id));
   // все входы из всех проб, по группам
   const names = [...new Set(probes.flatMap((p) => Object.keys(d.series[p.id] || {})))];
   const groups = new Map();
@@ -194,10 +206,11 @@ function render(d) {
   const thead = el("thead"), hr = el("tr");
   hr.append(el("th", "entry-h", ""));
   for (const p of probes) {
-    const th = el("th", "probe-h");
+    const th = el("th", "probe-h" + (p.abroad ? " abroad" : ""));
     th.scope = "col";
     const live = p.last && d.now - p.last < SILENT_AFTER;
     th.append(el("span", "pid", p.id));
+    if (p.abroad) th.append(el("span", "where", "вне РФ, контроль"));
     const st = el("span", "pst " + (live ? "live" : "silent"), p.last ? (live ? ago(p.last, d.now) : `молчит ${ago(p.last, d.now)}`) : "нет отчётов");
     th.append(st);
     const g = p.guard || {};
@@ -232,7 +245,7 @@ function render(d) {
       tr.append(th);
       for (const p of probes) {
         const t = (d.series[p.id] || {})[name];
-        const td = el("td", "pc");
+        const td = el("td", "pc" + (p.abroad ? " abroad" : ""));
         if (!t || !t.points.length) { td.append(el("span", "nodata", "—")); tr.append(td); continue; }
         const last = t.points[t.points.length - 1];
         const stale = !p.last || d.now - p.last >= SILENT_AFTER;
